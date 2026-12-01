@@ -161,7 +161,7 @@ function Session:OnPing(player, text, distribution)
         self:Enqueue({
             text = reply,
             routes = routes,
-            prio = PRIO_DISCOVERY,
+            prio = PRIO_DATA,
         })
     end)
 end
@@ -243,6 +243,15 @@ function Session:Discover(opts)
         deadline = now() + (opts.wait or 3),
     }
     local ping = table.concat({ "P", nonce, self:MyName(), self:Faction() }, SEP)
+    local pinged = {}
+    local function pingPlayer(player)
+        if not player or self:IsMe(player) or pinged[player.key] then return false end
+        local routes = self:Routes(player, false)
+        if #routes == 0 then return false end
+        pinged[player.key] = true
+        self:Enqueue({ text = ping, routes = routes, prio = PRIO_DISCOVERY })
+        return true
+    end
     if set.guild and IsInGuild and IsInGuild() then
         self:Enqueue({ text = ping, routes = { { kind = "broadcast", channel = "GUILD" } }, prio = PRIO_DISCOVERY })
     end
@@ -255,17 +264,30 @@ function Session:Discover(opts)
     if set.channel and self.channelId then
         self:Enqueue({ text = ping, routes = { { kind = "broadcast", channel = "CHANNEL", target = self.channelId } }, prio = PRIO_DISCOVERY })
     end
+    for _, stream in pairs(self.out) do
+        local player = stream.player
+        if player and not self:IsMe(player) and not pinged[player.key] then
+            local routes = self:Routes(player, false)
+            if #routes > 0 then
+                pinged[player.key] = true
+                self:Enqueue({ text = ping, routes = routes, prio = PRIO_DATA })
+            end
+        end
+    end
+    if set.channel or set.friends or set.battlenet then
+        local known = 0
+        for _, player in pairs(self.byKey) do
+            if known >= 20 then break end
+            if pingPlayer(player) then known = known + 1 end
+        end
+    end
     if set.friends and C_FriendList and C_FriendList.GetNumFriends then
         local sent = 0
         for i = 1, (C_FriendList.GetNumFriends() or 0) do
             if sent >= 15 then break end
             local info = C_FriendList.GetFriendInfoByIndex(i)
             if info and info.connected and info.name and not secret(info.name) then
-                local player = self:Player(info.name)
-                if player and not self:IsMe(player) then
-                    self:Enqueue({ text = ping, routes = self:Routes(player, false), prio = PRIO_DISCOVERY })
-                    sent = sent + 1
-                end
+                if pingPlayer(self:Player(info.name)) then sent = sent + 1 end
             end
         end
     end
@@ -282,15 +304,15 @@ function Session:Discover(opts)
             player.gameAccountID = game.gameAccountID
             player._enriched = player.name
             self.byGame[game.gameAccountID] = player
-            self:Enqueue({ text = ping, routes = self:Routes(player, false), prio = PRIO_DISCOVERY })
-            sent = sent + 1
+            if pingPlayer(player) then sent = sent + 1 end
         end)
     end
     return true
 end
 
 local function chunkLobby(lobbyId, seq, encoded, checksum, enc)
-    local size = 80
+    local extra = math.max(0, #tostring(lobbyId or "") - 6)
+    local size = math.max(40, 80 - extra)
     local n = math.max(1, math.ceil((#encoded > 0 and #encoded or 1) / size))
     if #encoded == 0 then n = 1 end
     local parts = {}
@@ -309,7 +331,7 @@ function Session:Broadcast(payload, channel)
     local okPack, encoded, checksum = pcall(packValue, payload)
     if not okPack then return false end
     self.broadcastId = (self.broadcastId or 0) + 1
-    local id = self.broadcastId
+    local id = tostring(self:MyName() or "") .. ":" .. tostring(self.broadcastId)
     if lobbyCast then
         local entry = self:ResolveLobbyBroadcast(channel)
         if not entry or not entry.channelId then return false end
@@ -503,13 +525,21 @@ function Session:Incoming(distribution, text, sender, gameAccountID)
         player = self:PlayerByGame(gameAccountID)
         if player then player.heardName = player.heardName or player.name end
     elseif type(sender) == "string" and not secret(sender) then
-        player = self:Intern(sender, sender)
+        local keep = distribution == "CHANNEL" and self:UsesForever()
+        player = self:Intern(sender, sender, keep)
         if player and distribution == "WHISPER" then player.direct = true end
         if player and (distribution == "CHANNEL") then player.onChannel = true end
     end
     if player and self:IsMe(player) then
         local kind = type(text) == "string" and text:sub(1, 1) or ""
-        if kind ~= "S" then return end
+        if kind ~= "S" then
+            if not (self:UsesForever() and distribution == "CHANNEL") then return end
+            local seen = foreverCore(player.heardName or player.name or "")
+            local mine = foreverCore(self:MyName())
+            if not (seen[1] and mine[2] and not seen[2] and seen[1]:lower() == mine[1]:lower()) then
+                return
+            end
+        end
     end
     if distribution == "BN" and player == nil and type(text) == "string" then
         local kind = text:sub(1, 1)

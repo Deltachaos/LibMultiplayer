@@ -114,9 +114,7 @@ function Session:Routes(player, allowRelay)
     if player.viaChannel and self.channelId then
         routes[#routes + 1] = { kind = "channel", player = player }
     end
-    if not player.viaChannel then
-        routes[#routes + 1] = { kind = "whisper", player = player }
-    end
+    routes[#routes + 1] = { kind = "whisper", player = player }
     if allowRelay and self.relayHost and self:Member(player) and not player:Same(self.relayHost) and not self:IsMe(player) then
         routes[#routes + 1] = { kind = "relay", player = player, host = self.relayHost }
     end
@@ -135,6 +133,14 @@ function Session:LogWhisper(player, text)
     log.at = now()
     log.texts[#log.texts + 1] = { at = now(), text = text }
     if #log.texts > 8 then table.remove(log.texts, 1) end
+end
+
+function Session:DropSendQueue()
+    self.queue = {}
+    for _, stream in pairs(self.out) do
+        stream.pending = {}
+        stream.unacked = (stream.seq or 0) + 1
+    end
 end
 
 function Session:Enqueue(item)
@@ -233,16 +239,23 @@ function Session:FlushOne()
     local bucket = self:Bucket()
     if bucket.tokens < 1 then return false end
     local t = now()
-    local best, bestAt
+    local best, bestAt, oldest, oldestAt
     for i = 1, #self.queue do
         local item = self.queue[i]
         if item.notBefore <= t and item.routes and item.routes[item.routeIndex] then
+            if not oldest or (item.added or t) < (oldest.added or t) then
+                oldest, oldestAt = item, i
+            end
             if not best or item.prio < best.prio or (item.prio == best.prio and item.added < best.added) then
                 best, bestAt = item, i
             end
         end
     end
     if not best then return false end
+    bucket.fair = (bucket.fair or 0) + 1
+    if oldest and oldest ~= best and bucket.fair % 3 == 0 and t - (oldest.added or t) >= 0.5 then
+        best, bestAt = oldest, oldestAt
+    end
     local text, distribution, target = self:Wire(best)
     if not text then
         best.routeIndex = best.routeIndex + 1

@@ -73,6 +73,21 @@ Payloads are LibSerialize, then LibDeflate. Each message is split into 80-byte c
 
 `onFail` reasons include `"trial"`, `"no-route"`, `"serialize"`, and `"offline"`.
 
+## Reload
+
+`/reload` wipes addon memory. Save a snapshot into SavedVariables and restore it after `New`:
+
+```lua
+MyAddonDB.session = session:Serialize()
+
+local session = LibStub("LibMultiplayer-1.0"):New({ prefix = "MyAddon" })
+session:Deserialize(MyAddonDB.session)
+```
+
+The snapshot is a plain table: known players, outgoing and incoming sequence numbers, unacked payloads, the hidden channel, and lobbies this session hosted or joined (including a password this session already knew). Callbacks are not saved. Pending reliable messages are retried with a fresh timeout. `GetTime` resets on reload, so stored timestamps are not reused. Register `OnMessage` before or immediately after `Deserialize` so a retry that arrives during load is not dropped.
+
+A client that is mid-reload cannot receive. `Send` still queues; backoff retries until the peer is back or the absolute timeout elapses.
+
 Sends share a token bucket per prefix: burst 8, refill 4 per second. Queue priority is ACK, reliable data, discovery, then broadcast.
 
 ## Broadcasts
@@ -109,25 +124,33 @@ session:OnJoinResult(function(id, accepted, reason) end)
 session:DelistLobby()
 session:Leave()
 session:Lobbies()
+session:GetLobby(uuid)
+lobby:Serialize()
+session:SerializeLobby(uuid)
+session:DeserializeLobby(saved)
 session:OnLobbies(function(list) end)
 session:OnLobby(function(lobby) end)
 ```
 
+`ListLobby` gives the lobby a UUID from `lobby:Id()`. Advertisements carry that UUID, and `session:GetLobby(uuid)` returns the cached lobby, including after a reload. Hyphens in the UUID are optional for lookup. The hidden lobby channel uses the first eight hex characters of the UUID so the name stays within 31 characters.
+
 A session hosts one lobby and sits in one lobby. `ListLobby` while you are a guest of someone else returns nil. Calling it again while you are already the host returns the existing lobby.
+
+`lobby:Serialize()` is a plain table for SavedVariables: id, roster, password this session already knew, and whether you were hosting or seated. `session:DeserializeLobby` restores that one lobby and returns it. The full `session:Serialize` snapshot includes every cached lobby the same way.
 
 `OnLobbies` receives the full cached list whenever a lobby is added, updated, or removed. `OnLobby` receives one lobby the first time it is seen, including a lobby this session just listed. A repeated advertisement does not call it again.
 
 `Join` is asynchronous. `true` means the request was queued, not that you were accepted. `OnJoinResult` fires with `accepted` and, on failure, `"password"`, `"full"`, `"spectators"`, or `"no-route"`. An empty password is treated as no password. If the advertisement already says the lobby is locked and the password is missing, `Join` returns false and reports `"password"` without sending. A locked lobby asks for a one-time proof of the password. The password itself is not sent, stored in the advertisement, or copied into `info`.
 
-`capacity` counts the host and the seated players. Spectators use `spectators` and do not take a player seat, do not become relay endpoints, and are not listed in `Members()`. Both roles join the lobby channel after the roster includes them, and both can send and receive `lobby:Broadcast`. Leaving or delisting leaves the lobby channel and stays on the board channel. The lobby channel name is the prefix, with non-alphanumeric characters removed, plus the six-character lobby id.
+`capacity` counts the host and the seated players. Spectators use `spectators` and do not take a player seat, do not become relay endpoints, and are not listed in `Members()`. Both roles join the lobby channel after the roster includes them, and both can send and receive `lobby:Broadcast`. Leaving or delisting leaves the lobby channel and stays on the board channel. The lobby channel name is the prefix, with non-alphanumeric characters removed, plus the first eight hex characters of the lobby UUID.
 
-`lobby:HasPassword()` is the public flag. `Id`, `Host`, `Members`, `Count`, `Capacity`, `Title`, `Info`, `IsMine`, `Channel`, `Spectators`, `SpectatorCount`, `SpectatorCapacity`, and `IsSpectator` describe the cached lobby.
+`lobby:HasPassword()` is the public flag. `Id` is the UUID. `Host`, `Members`, `Count`, `Capacity`, `Title`, `Info`, `IsMine`, `Channel`, `Spectators`, `SpectatorCount`, `SpectatorCapacity`, `IsSpectator`, and `Serialize` describe the cached lobby.
 
 A password seals `lobby:Broadcast` and `Broadcast(payload, "LOBBY")`. LibCrypto derives two keys with HKDF-BLAKE2s, encrypts with ChaCha20, and tags the ciphertext with keyed BLAKE2s. A member without the password, or with the wrong one, does not see the payload. `session:Send` between two players stays a normal reliable message and is not sealed with the lobby password.
 
 ## Debug addon
 
-`LibMultiplayerDebug` depends on LibCrypto and LibMultiplayer. Type `/lmp` on two accounts. Both sides use the prefix and hidden channel `LMPDebug`. The window has a password box, a player cap, and a spectator cap (the spectator box defaults to 4), plus List, Delist, Leave, Join, Watch, and Cast Lobby. `/lmp help` lists the slash commands.
+`LibMultiplayerDebug` depends on LibCrypto and LibMultiplayer. Type `/lmp` on two accounts. Both sides use the prefix and hidden channel `LMPDebug`. Start Test includes a `/reload` of the peer: the session snapshot is stored in `LibMultiplayerDebugDB` and restored after load, then a reliable send that went out while they were down must still arrive. `/lmp help` lists the slash commands.
 
 ## Tests
 

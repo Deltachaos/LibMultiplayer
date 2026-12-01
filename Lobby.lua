@@ -27,6 +27,7 @@ local PRIO_ACK = ns.PRIO_ACK
 local PRIO_DATA = ns.PRIO_DATA
 local PRIO_DISCOVERY = ns.PRIO_DISCOVERY
 local PRIO_BROADCAST = ns.PRIO_BROADCAST
+local copyPlain = ns.copyPlain
 
 function Session:OnLobbies(fn)
     self.lobbyListeners[#self.lobbyListeners + 1] = fn
@@ -121,7 +122,35 @@ function Session:WrapLobby(id)
     function api:Broadcast(payload)
         return session:Broadcast(payload, api)
     end
+    function api:Serialize()
+        return session:SerializeLobby(id)
+    end
     return api
+end
+
+local function foldLobbyId(id)
+    if type(id) ~= "string" then return "" end
+    return id:gsub("%-", ""):lower()
+end
+
+function Session:ResolveLobbyId(id)
+    if type(id) == "table" and type(id.Id) == "function" then id = id:Id() end
+    if type(id) ~= "string" or id == "" then return nil end
+    if self.lobbies[id] then return id end
+    local folded = foldLobbyId(id)
+    if folded == "" then return nil end
+    for key, entry in pairs(self.lobbies) do
+        if foldLobbyId(key) == folded or foldLobbyId(entry.id) == folded then
+            return entry.id
+        end
+    end
+    return nil
+end
+
+function Session:GetLobby(id)
+    local resolved = self:ResolveLobbyId(id)
+    if not resolved then return nil end
+    return self:WrapLobby(resolved)
 end
 
 function Session:FireLobbies()
@@ -203,7 +232,18 @@ function Session:UpsertLobby(desc, localListed)
     entry.info = desc.info
     entry.hostName = desc.host
     entry.hostPlayer = desc.host and self:Intern(desc.host) or entry.hostPlayer
-    entry.members = members
+    local rev = tonumber(desc.rev)
+    if rev and entry.rev and rev < entry.rev then
+        entry.seen = now()
+        return entry
+    end
+    if rev then entry.rev = rev end
+    local seated = self:InLobby(desc.id) or (self.hosted and self.hosted.id == desc.id)
+    if not seated then
+        entry.members = members
+    elseif localListed then
+        entry.members = members
+    end
     entry.seen = now()
     if desc.hasPassword ~= nil then
         local flag = desc.hasPassword and true or false
@@ -219,7 +259,9 @@ function Session:UpsertLobby(desc, localListed)
     local watching = type(desc.watching) == "table" and desc.watching or (entry.watching or {})
     local oldWatch = entry.watching and #entry.watching or -1
     if oldWatch ~= #watching then changed = true end
-    entry.watching = watching
+    if not seated or localListed then
+        entry.watching = watching
+    end
     entry.pending = entry.pending or {}
     if localListed then entry.localListed = true end
     if self.hosted and self.hosted.id == desc.id then
@@ -242,6 +284,7 @@ function Session:LobbyDescriptor(entry)
         spectators = entry.spectatorCap or 0,
         hasPassword = (entry.password ~= nil and entry.password ~= "") or entry.hasPassword or false,
         info = entry.info,
+        rev = entry.rev or 0,
     }
 end
 
@@ -266,26 +309,35 @@ function Session:Advertise(entry)
     return true
 end
 
-local ID_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
-
-local function newId()
-    local out = {}
-    for i = 1, 6 do
-        local n = math.random(1, #ID_CHARS)
-        out[i] = ID_CHARS:sub(n, n)
+local function newUuid()
+    local b = {}
+    local raw = Crypto:Random(16)
+    if type(raw) == "string" and #raw >= 16 then
+        for i = 1, 16 do b[i] = raw:byte(i) end
+    else
+        for i = 1, 16 do b[i] = math.random(0, 255) end
     end
-    return table.concat(out)
+    b[7] = (b[7] % 16) + 64
+    b[9] = (b[9] % 64) + 128
+    return string.format(
+        "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+        b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8],
+        b[9], b[10], b[11], b[12], b[13], b[14], b[15], b[16]
+    )
 end
 
 function Session:LobbyChannelName(id)
+    local token = foldLobbyId(id):sub(1, 8)
+    if token == "" then token = "lobby" end
     local prefix = (self.prefix or ""):gsub("[^%w]", "")
     if prefix == "" then prefix = "L" end
-    local name = prefix .. tostring(id)
-    if #name > 31 then name = prefix:sub(1, 31 - #tostring(id)) .. tostring(id) end
+    local name = prefix .. token
+    if #name > 31 then name = prefix:sub(1, 31 - #token) .. token end
     return name
 end
 
 function Session:InLobby(id)
+    id = self:ResolveLobbyId(id) or id
     if self.joined and self.joined.id == id then return true end
     if self.hosted and self.hosted.id == id then return true end
     return false
@@ -296,7 +348,7 @@ function Session:ResolveLobbyBroadcast(channel)
     if channel == "LOBBY" then
         entry = self.joined or self.hosted
     elseif type(channel) == "table" and type(channel.Id) == "function" then
-        local id = channel:Id()
+        local id = self:ResolveLobbyId(channel)
         entry = id and self.lobbies[id] or nil
         if entry and not self:InLobby(id) then entry = nil end
     end
@@ -321,6 +373,7 @@ function Session:DropLobbyChannel(entry)
     entry.channelId = nil
     entry.channelName = nil
     entry.joinTries = 0
+    entry.nextJoin = nil
 end
 
 function Session:TryJoinLobbyChannel(entry)
@@ -335,8 +388,11 @@ function Session:TryJoinLobbyChannel(entry)
     end
     if entry.channelId then return end
     if not self:ChannelReady() then return end
-    if (entry.joinTries or 0) >= 5 then return end
+    local t = now()
+    if entry.nextJoin and t < entry.nextJoin then return end
+    if (entry.joinTries or 0) >= 8 then return end
     entry.joinTries = (entry.joinTries or 0) + 1
+    entry.nextJoin = t + 1
     local join = JoinTemporaryChannel or JoinChannelByName
     if join then pcall(join, entry.channelName) end
     if GetChannelName then
@@ -352,8 +408,8 @@ function Session:ListLobby(desc)
     desc = desc or {}
     if self.joined and not (self.hosted and self.joined.id == self.hosted.id) then return nil end
     if self.hosted and self.lobbies[self.hosted.id] then return self:WrapLobby(self.hosted.id) end
-    local id = newId()
-    while self.lobbies[id] do id = newId() end
+    local id = newUuid()
+    while self.lobbies[id] do id = newUuid() end
     local me = self:MyName()
     local entry = self:UpsertLobby({
         id = id,
@@ -511,6 +567,7 @@ function Session:OnJoin(player, id, role, proof)
         entry.members[#entry.members + 1] = name
     end
     entry.seen = now()
+    entry.rev = (entry.rev or 0) + 1
     self:SendRoster(entry)
     self:Advertise(entry)
     self:FireLobbies()
@@ -543,14 +600,23 @@ function Session:OnReject(id, reason)
 end
 
 function Session:OnRoster(id, packedPlayers, packedWatchers)
-    local entry = self.lobbies[id]
-    if not entry then return end
     local members = splitNames(packedPlayers)
     local watching = splitNames(packedWatchers)
     if #members == 0 then return end
+    local entry = self.lobbies[id]
+    if not entry then
+        entry = self:UpsertLobby({
+            id = id,
+            host = members[1],
+            members = members,
+            watching = watching,
+        }, false)
+        if not entry then return end
+    end
     entry.members = members
     entry.watching = watching
     entry.seen = now()
+    entry.rev = (entry.rev or 0) + 1
     local role
     for i = 1, #members do
         local player = self:Intern(members[i])
@@ -600,6 +666,7 @@ function Session:OnLeave(player, id)
     entry.members = keep(entry.members)
     entry.watching = keep(entry.watching)
     entry.seen = now()
+    entry.rev = (entry.rev or 0) + 1
     self:SendRoster(entry)
     self:Advertise(entry)
     self:FireLobbies()
@@ -611,7 +678,7 @@ function Session:Join(lobby, opts)
     local spectator = opts.spectator and true or false
     local password = opts.password
     if type(password) ~= "string" or password == "" then password = nil end
-    local id = type(lobby) == "table" and lobby.Id and lobby:Id() or lobby
+    local id = self:ResolveLobbyId(lobby)
     local entry = id and self.lobbies[id]
     if not entry or not entry.hostPlayer then return false end
     if self.joined and self.joined.id ~= id then return false end
@@ -663,6 +730,80 @@ function Session:Leave()
         end
     end
     return true
+end
+
+function Session:SerializeLobby(lobby)
+    local id = self:ResolveLobbyId(lobby)
+    local entry = id and self.lobbies[id]
+    if not entry then return nil end
+    local seated = self:InLobby(entry.id)
+    local hosted = self.hosted and self.hosted.id == entry.id
+    local relay
+    if seated and self.relayHost then
+        relay = self.relayHost.name or self.relayHost.heardName
+    end
+    return {
+        v = 1,
+        id = entry.id,
+        title = entry.title or "",
+        capacity = entry.capacity,
+        hostName = entry.hostName,
+        members = copyList(entry.members or {}),
+        watching = copyList(entry.watching or {}),
+        spectatorCap = entry.spectatorCap or 0,
+        hasPassword = entry.hasPassword and true or nil,
+        password = entry.password,
+        info = copyPlain and copyPlain(entry.info, 0) or entry.info,
+        localListed = entry.localListed and true or nil,
+        wantChannel = entry.wantChannel and true or nil,
+        hosted = hosted or nil,
+        seated = seated or nil,
+        lobbyRole = (self.joined and self.joined.id == entry.id) and self.lobbyRole or nil,
+        relayHostName = relay,
+    }
+end
+
+function Session:DeserializeLobby(data)
+    if type(data) ~= "table" or type(data.id) ~= "string" or data.id == "" then return nil end
+    local entry = self:UpsertLobby({
+        id = data.id,
+        title = data.title,
+        capacity = data.capacity,
+        host = data.hostName,
+        members = data.members,
+        watching = data.watching,
+        spectators = data.spectatorCap,
+        hasPassword = data.hasPassword,
+        info = data.info,
+    }, data.localListed or data.hosted)
+    if not entry then return nil end
+    if type(data.password) == "string" and data.password ~= "" then
+        entry.password = data.password
+        entry.hasPassword = true
+    end
+    if data.hosted then
+        self.hosted = entry
+        self.joined = entry
+        self.relayHost = nil
+        self.lobbyRole = "player"
+        entry.localListed = true
+        self:WantLobbyChannel(entry)
+        self:TryJoinLobbyChannel(entry)
+        self:Advertise(entry)
+    elseif data.seated then
+        self.joined = entry
+        self.lobbyRole = data.lobbyRole or "player"
+        if data.relayHostName then
+            self.relayHost = self:Intern(data.relayHostName)
+        elseif entry.hostPlayer and not self:IsMe(entry.hostPlayer) and self.lobbyRole == "player" then
+            self.relayHost = entry.hostPlayer
+        end
+        self:WantLobbyChannel(entry)
+        self:TryJoinLobbyChannel(entry)
+    elseif data.wantChannel then
+        self:WantLobbyChannel(entry)
+    end
+    return self:WrapLobby(entry.id)
 end
 
 function Session:OnUpdate()

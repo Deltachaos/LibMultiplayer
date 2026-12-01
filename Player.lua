@@ -133,13 +133,23 @@ function Session:PlayerKey(name)
     return (char .. "-" .. realm:gsub("[%s%-]", "")):lower()
 end
 
+local function foreverPick(player)
+    local named = player.name or ""
+    local heard = player.heardName or ""
+    local fromName, fromHeard = foreverCore(named), foreverCore(heard)
+    if fromName[2] then return named, fromName end
+    if fromHeard[2] then return heard, fromHeard end
+    if #named >= #heard then return named, fromName end
+    return heard, fromHeard
+end
+
 function Session:DisplayName(player)
-    local name = player.heardName or player.name or ""
     if self:UsesForever() then
-        local parts = foreverCore(name)
+        local _, parts = foreverPick(player)
         if parts[2] then return parts[1] .. " " .. parts[2] end
-        return parts[1] or name
+        return parts[1] or player.name or player.heardName or ""
     end
+    local name = player.heardName or player.name or ""
     if Ambiguate then
         local ok, shown = pcall(Ambiguate, name, "none")
         if ok and type(shown) == "string" and not secret(shown) then return shown end
@@ -150,9 +160,8 @@ function Session:DisplayName(player)
 end
 
 function Session:Address(player)
-    local name = player.heardName or player.name or ""
     if self:UsesForever() then
-        local parts = foreverCore(name)
+        local name, parts = foreverPick(player)
         if parts[2] then return parts[1] .. "-" .. parts[2] end
         return parts[1] or (name:gsub("%s+", "-"))
     end
@@ -168,10 +177,10 @@ function Session:WireName(player)
     return player.name
 end
 
-function Session:Intern(name, heard)
+function Session:Intern(name, heard, noExpand)
     if type(name) ~= "string" or name == "" or secret(name) then return nil end
     name = trim(name)
-    if self:UsesForever() and not name:find("%s") and not name:find("%-") then
+    if not noExpand and self:UsesForever() and not name:find("%s") and not name:find("%-") then
         name = self:ExpandSurname(name)
     end
     local key = self:PlayerKey(name)

@@ -592,6 +592,63 @@ Test.test("channel discovery finds a forever peer when the sender is first-name 
     assertTrue(found:Same(alice.session:Player("Deltachaos Paladin")))
 end)
 
+Test.test("a truncated forever channel sender is not treated as self", function()
+    local alice = newClient({
+        id = "alice", unit = "Deltachaos", surname = "Paladin", regional = true,
+        channelSender = "Deltachaos",
+        guild = "guild",
+        roster = { "Deltachaos Paladin-CAMWOWEU4Realm9RPPvP" },
+    })
+    local bob = newClient({
+        id = "bob", unit = "Deltachaos", surname = "Zwerg", regional = true,
+        channelSender = "Deltachaos",
+        guild = "guild",
+        roster = { "Deltachaos Paladin-CAMWOWEU4Realm9RPPvP" },
+    })
+    alice.session:EnableChannel("Board")
+    bob.session:EnableChannel("Board")
+    advance({ alice, bob }, 0.5)
+    local found
+    alice.session:Discover({
+        where = { "channel" },
+        wait = 3,
+        onPlayer = function(player) found = player end,
+    })
+    advance({ alice, bob }, 4)
+    assertTrue(found ~= nil, "channel peer was dropped as self")
+    assertEq(found:DisplayName(), "Deltachaos Zwerg")
+    local heard
+    alice.session:OnBroadcast(function(_, payload) heard = payload end)
+    assertTrue(bob.session:Broadcast({ text = "hi" }, "CHANNEL"))
+    advance({ alice, bob }, 0.5)
+    assertEq(heard and heard.text, "hi")
+end)
+
+Test.test("a discovery pong is not starved by friend pings", function()
+    local friends = {}
+    for i = 1, 20 do
+        friends[i] = { connected = true, name = "Friend" .. i .. "-Stormrage" }
+    end
+    local alice = newClient({
+        id = "alice", unit = "Alice",
+        charFriends = friends,
+    })
+    local bob = newClient({ id = "bob", unit = "Bob" })
+    alice.session:EnableChannel("Board")
+    bob.session:EnableChannel("Board")
+    advance({ alice, bob }, 0.5)
+    local found
+    alice.session:Discover({
+        where = "all",
+        wait = 3,
+        onPlayer = function(player)
+            if player:DisplayName() == "Bob" then found = player end
+        end,
+    })
+    advance({ alice, bob }, 3.5)
+    assertTrue(found ~= nil, "channel pong waited behind friend pings")
+end)
+
 Test.test("other faction on the channel is addressed there", function()
     local alice = newClient({ id = "alice", unit = "Alice", faction = "Alliance" })
     local bob = newClient({ id = "bob", unit = "Bob", faction = "Horde" })
@@ -702,6 +759,14 @@ Test.test("join grows the roster and the host relays only members", function()
     advance({ host, alice, carol }, 1)
     assertEq(lobby:Count(), 3)
     assertEq(alice.session:Lobbies()[1]:Count(), 3)
+    alice.session:UpsertLobby({
+        id = lobby:Id(),
+        title = "Room",
+        host = "Host",
+        members = { "Host" },
+        rev = 0,
+    }, false)
+    assertEq(alice.session:Lobbies()[1]:Count(), 3, "a stale advertisement overwrote the joined roster")
 
     world.fail["alice->Carol"] = 9
     world.fail["alice->Carol-Stormrage"] = 9
@@ -923,4 +988,147 @@ Test.test("OnLobby reports a lobby once when it is first seen", function()
     assertEq(title, "Once")
     advance({ alice, bob }, 31)
     assertEq(seen, 1, "a repeated advertisement looked like a new lobby")
+end)
+
+local function dropClient(client)
+    for i = #world.clients, 1, -1 do
+        if world.clients[i] == client then table.remove(world.clients, i) end
+    end
+end
+
+local function reloadClient(client, spec)
+    local snap = client.session:Serialize()
+    dropClient(client)
+    local fresh = newClient(spec)
+    assertTrue(fresh.session:Deserialize(snap), "deserialize failed")
+    return fresh
+end
+
+Test.test("serialize restores a lobby seat and the reliable stream", function()
+    local host = newClient({ id = "host", unit = "Host" })
+    local alice = newClient({ id = "alice", unit = "Alice" })
+    host.session:EnableChannel("Board")
+    alice.session:EnableChannel("Board")
+    advance({ host, alice }, 0.5)
+    local lobby = host.session:ListLobby({ title = "Keep", capacity = 2, info = {} })
+    advance({ host, alice }, 0.5)
+    assertTrue(alice.session:Join(alice.session:Lobbies()[1]))
+    advance({ host, alice }, 1)
+    assertEq(lobby:Count(), 2)
+
+    local got = {}
+    alice.session:OnMessage(function(_, value) got[#got + 1] = value end)
+    assertTrue(host.session:Send(host.session:Player("Alice"), { n = 1 }))
+    advance({ host, alice }, 0.5)
+    assertEq(#got, 1)
+
+    alice = reloadClient(alice, { id = "alice", unit = "Alice" })
+    local got2 = {}
+    alice.session:OnMessage(function(_, value) got2[#got2 + 1] = value end)
+    advance({ host, alice }, 0.5)
+    assertEq(alice.session:GetLobby(lobby:Id()):Title(), "Keep")
+    assertEq(alice.session:GetLobby(lobby:Id()):Count(), 2)
+    assertEq(alice.session:Lobbies()[1]:Title(), "Keep")
+    assertEq(alice.session:Lobbies()[1]:Count(), 2)
+    assertTrue(host.session:Send(host.session:Player("Alice"), { n = 2 }))
+    advance({ host, alice }, 0.5)
+    assertEq(#got2, 1)
+    assertEq(got2[1].n, 2)
+end)
+
+Test.test("a send during the peer reload is retried after restore", function()
+    local alice = newClient({ id = "alice", unit = "Alice" })
+    local bob = newClient({ id = "bob", unit = "Bob" })
+    local got = {}
+    bob.session:OnMessage(function(_, value) got[#got + 1] = value end)
+    assertTrue(alice.session:Send(alice.session:Player("Bob"), { n = 1, text = "before" }))
+    advance({ alice, bob }, 0.5)
+    assertEq(#got, 1)
+
+    local snap = bob.session:Serialize()
+    dropClient(bob)
+    assertTrue(alice.session:Send(alice.session:Player("Bob"), { n = 2, text = "during" }))
+    advance({ alice }, 3)
+    assertEq(#got, 1, "reload peer received while gone")
+
+    bob = newClient({ id = "bob", unit = "Bob" })
+    assertTrue(bob.session:Deserialize(snap))
+    local got2 = {}
+    bob.session:OnMessage(function(_, value) got2[#got2 + 1] = value end)
+    advance({ alice, bob }, 4)
+    assertEq(#got2, 1, "retry was not delivered after restore")
+    assertEq(got2[1].n, 2)
+    assertEq(got2[1].text, "during")
+end)
+
+Test.test("a lobby has a uuid and DeserializeLobby restores the seat", function()
+    local host = newClient({ id = "host", unit = "Host" })
+    local alice = newClient({ id = "alice", unit = "Alice" })
+    host.session:EnableChannel("Board")
+    alice.session:EnableChannel("Board")
+    advance({ host, alice }, 0.5)
+    local lobby = host.session:ListLobby({
+        title = "Keep",
+        capacity = 2,
+        password = "pw",
+        info = { k = 1 },
+    })
+    local id = lobby:Id()
+    assertTrue(
+        type(id) == "string" and id:match("^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$"),
+        "id was not a uuid: " .. tostring(id)
+    )
+    assertEq(id:sub(15, 15), "4")
+    assertEq(host.session:GetLobby(id):Title(), "Keep")
+    assertEq(host.session:GetLobby(id:upper():gsub("%-", "")):Title(), "Keep")
+    local token = id:gsub("%-", ""):sub(1, 8)
+    assertEq(host.session:LobbyChannelName(id), "MyAddon" .. token)
+    advance({ host, alice }, 0.5)
+    assertEq(alice.session:GetLobby(id):Title(), "Keep")
+    assertTrue(alice.session:Join(alice.session:GetLobby(id), "pw"))
+    advance({ host, alice }, 1)
+    assertEq(lobby:Count(), 2)
+
+    local snap = alice.session:GetLobby(id):Serialize()
+    assertEq(snap.id, id)
+    assertEq(snap.password, "pw")
+    assertEq(snap.info.k, 1)
+    assertTrue(snap.seated)
+    assertTrue(not snap.hosted)
+
+    dropClient(alice)
+    local alice2 = newClient({ id = "alice", unit = "Alice" })
+    alice2.session:EnableChannel("Board")
+    local restored = alice2.session:DeserializeLobby(snap)
+    assertTrue(restored ~= nil, "DeserializeLobby returned nil")
+    assertEq(restored:Id(), id)
+    assertEq(alice2.session:GetLobby(id):Count(), 2)
+    assertEq(alice2.session:GetLobby(id):Title(), "Keep")
+
+    local heard
+    host.session:OnBroadcast(function(_, payload, channel, fromLobby)
+        heard = payload
+        assertEq(channel, "LOBBY")
+        assertEq(fromLobby:Id(), id)
+    end)
+    assertTrue(alice2.session:GetLobby(id):Broadcast({ text = "back" }))
+    advance({ host, alice2 }, 1)
+    assertEq(heard and heard.text, "back")
+end)
+
+Test.test("session serialize round-trips a hosted lobby uuid", function()
+    local host = newClient({ id = "host", unit = "Host" })
+    host.session:EnableChannel("Board")
+    advance({ host }, 0.5)
+    local lobby = host.session:ListLobby({ title = "Hosted", capacity = 3, info = {} })
+    local id = lobby:Id()
+    local snap = host.session:Serialize()
+    assertEq(snap.hostedId, id)
+    assertEq(snap.lobbies[1].id, id)
+    assertTrue(snap.lobbies[1].hosted)
+    dropClient(host)
+    local host2 = newClient({ id = "host", unit = "Host" })
+    assertTrue(host2.session:Deserialize(snap))
+    assertEq(host2.session:GetLobby(id):Title(), "Hosted")
+    assertTrue(host2.session:GetLobby(id):IsMine())
 end)

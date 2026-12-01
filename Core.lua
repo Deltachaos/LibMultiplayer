@@ -40,8 +40,16 @@ Reliable player-to-player messaging, discovery, and lobbies for WoW addons.
     session:DelistLobby()
     session:Leave()
     session:Lobbies()
+    session:GetLobby(lobby:Id())          -- UUID from ListLobby
+    lobby:Serialize()
+    session:SerializeLobby(lobby:Id())
+    session:DeserializeLobby(saved)
     session:OnLobbies(function(list) end)
     session:OnLobby(function(lobby) end)  -- first time a lobby is seen
+
+    -- Across /reload, keep the reliable streams and lobby seat:
+    Saved = session:Serialize()
+    session:Deserialize(Saved)
 
 A player object hides whisper addressing and the route. Send tries Battle.net game
 data, then the hidden channel, then an addon whisper, then the lobby host.
@@ -53,7 +61,7 @@ README.md for the full usage. Run the tests with:
 lua5.1 ../LibUnitWow/run.lua
 ]]
 
-local MAJOR, MINOR = "LibMultiplayer-1.0", 3
+local MAJOR, MINOR = "LibMultiplayer-1.0", 8
 local Lib = LibStub:NewLibrary(MAJOR, MINOR)
 if not Lib then return end
 

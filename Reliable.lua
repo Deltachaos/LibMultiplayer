@@ -259,19 +259,21 @@ function Session:Ingest(player, kind, id, part, parts, checksum, payload, distri
         local ok, value = unpackValue(encoded, box.checksum)
         if ok and self.onBroadcast then self.onBroadcast(player, value, channel or "CHANNEL") end
     elseif kind == "C" then
+        local lobbyId = box.lobby
+        if self.ResolveLobbyId then lobbyId = self:ResolveLobbyId(box.lobby) or box.lobby end
         if box.enc == "1" then
-            local entry = self.lobbies[box.lobby]
+            local entry = lobbyId and self.lobbies[lobbyId]
             local password = entry and entry.password
             if not password or password == "" then return end
             local okRaw, raw = pcall(LibDeflate.DecodeForWoWAddonChannel, LibDeflate, encoded)
             if not okRaw or type(raw) ~= "string" then return end
-            local opened = Crypto:Open(password, box.lobby, raw)
+            local opened = Crypto:Open(password, entry.id, raw)
             if not opened then return end
             encoded = opened
         end
         local ok, value = unpackValue(encoded, box.checksum)
-        if ok and box.lobby and self:InLobby(box.lobby) and self.onBroadcast then
-            self.onBroadcast(player, value, "LOBBY", self:WrapLobby(box.lobby))
+        if ok and lobbyId and self:InLobby(lobbyId) and self.onBroadcast then
+            self.onBroadcast(player, value, "LOBBY", self:WrapLobby(lobbyId))
         end
     elseif kind == "Y" then
         local ok, value = unpackValue(encoded, box.checksum)
