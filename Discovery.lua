@@ -334,7 +334,9 @@ function Session:Broadcast(payload, channel)
     local id = tostring(self:MyName() or "") .. ":" .. tostring(self.broadcastId)
     if lobbyCast then
         local entry = self:ResolveLobbyBroadcast(channel)
-        if not entry or not entry.channelId then return false end
+        if not entry then return false end
+        if self.LobbyChannelId then self:LobbyChannelId(entry) end
+        if not entry.channelId and entry.wantChannel then self:TryJoinLobbyChannel(entry) end
         local blob, encFlag = encoded, "0"
         if entry.password and entry.password ~= "" then
             local okSeal, raw = pcall(Crypto.Seal, Crypto, entry.password, entry.id, encoded)
@@ -343,14 +345,38 @@ function Session:Broadcast(payload, channel)
             encFlag = "1"
         end
         local chunks = chunkLobby(entry.id, id, blob, checksum, encFlag)
-        for i = 1, #chunks do
-            self:Enqueue({
-                text = chunks[i],
-                routes = { { kind = "broadcast", channel = "CHANNEL", target = entry.channelId } },
-                prio = PRIO_BROADCAST,
-            })
+        local queued = false
+        if entry.channelId then
+            for i = 1, #chunks do
+                self:Enqueue({
+                    text = chunks[i],
+                    routes = { { kind = "broadcast", channel = "CHANNEL", target = entry.channelId } },
+                    prio = PRIO_DATA,
+                })
+            end
+            queued = true
         end
-        return true
+        local function fanout(list)
+            for i = 1, #(list or {}) do
+                local member = self:Intern(list[i])
+                if member and not self:IsMe(member) then
+                    local routes = self:Routes(member, false)
+                    if #routes > 0 then
+                        for j = 1, #chunks do
+                            self:Enqueue({
+                                text = chunks[j],
+                                routes = copyList(routes),
+                                prio = PRIO_DATA,
+                            })
+                        end
+                        queued = true
+                    end
+                end
+            end
+        end
+        fanout(entry.members)
+        fanout(entry.watching)
+        return queued
     end
     local chunks = chunkWire("B", id, encoded, checksum)
     local channels = {}
@@ -420,26 +446,42 @@ function Session:ChannelReady()
     return true
 end
 
+function Session:BoardChannelId()
+    if not self.channelName or not GetChannelName then return self.channelId end
+    local ok, id, name = pcall(GetChannelName, self.channelName)
+    if not ok or type(id) ~= "number" or id <= 0 then return self.channelId end
+    if type(name) == "string" and name:lower() ~= self.channelName:lower() then return self.channelId end
+    self.channelId = id
+    return id
+end
+
 function Session:TryJoinChannel()
     if not self.wantChannel or not self.channelName then return end
     if GetChannelName then
-        local ok, id = pcall(GetChannelName, self.channelName)
-        if ok and type(id) == "number" and id > 0 then
+        local ok, id, name = pcall(GetChannelName, self.channelName)
+        if ok and type(id) == "number" and id > 0 and (type(name) ~= "string" or name:lower() == self.channelName:lower()) then
             self.channelId = id
             self:HideChannel()
             if self.advertisePending then self:Advertise(self.advertisePending) end
             return
         end
     end
-    if self.channelId then return end
+    if self.channelId then
+        local ok, id, name = pcall(GetChannelName, self.channelId)
+        if ok and type(id) == "number" and id > 0 and type(name) == "string" and name:lower() == self.channelName:lower() then
+            return
+        end
+        self.channelId = nil
+        self.joinTries = 0
+    end
     if not self:ChannelReady() then return end
     if (self.joinTries or 0) >= 5 then return end
     self.joinTries = (self.joinTries or 0) + 1
     local join = JoinTemporaryChannel or JoinChannelByName
     if join then pcall(join, self.channelName) end
     if GetChannelName then
-        local ok, id = pcall(GetChannelName, self.channelName)
-        if ok and type(id) == "number" and id > 0 then
+        local ok, id, name = pcall(GetChannelName, self.channelName)
+        if ok and type(id) == "number" and id > 0 and (type(name) ~= "string" or name:lower() == self.channelName:lower()) then
             self.channelId = id
             self:HideChannel()
             self.lastBeat = 0
@@ -525,9 +567,13 @@ function Session:Incoming(distribution, text, sender, gameAccountID)
         player = self:PlayerByGame(gameAccountID)
         if player then player.heardName = player.heardName or player.name end
     elseif type(sender) == "string" and not secret(sender) then
-        local keep = distribution == "CHANNEL" and self:UsesForever()
+        local truncated = self:UsesForever() and not sender:find("%s") and not sender:find("%-")
+        local keep = truncated and (distribution == "CHANNEL" or distribution == "WHISPER")
         player = self:Intern(sender, sender, keep)
-        if player and distribution == "WHISPER" then player.direct = true end
+        if player and distribution == "WHISPER" then
+            player.direct = true
+            player = self:ResolveForeverPlayer(player) or player
+        end
         if player and (distribution == "CHANNEL") then player.onChannel = true end
     end
     if player and self:IsMe(player) then

@@ -20,7 +20,8 @@ local WINDOW = ns.WINDOW
 local BURST = ns.BURST
 local RATE = ns.RATE
 local LOBBY_TTL = ns.LOBBY_TTL
-local LOBBY_AD = ns.LOBBY_AD
+local LOBBY_AD_MIN = ns.LOBBY_AD_MIN
+local LOBBY_AD_MAX = ns.LOBBY_AD_MAX
 local HEARTBEAT = ns.HEARTBEAT
 local WHISPER_ECHO = ns.WHISPER_ECHO
 local PRIO_ACK = ns.PRIO_ACK
@@ -122,6 +123,9 @@ function Session:WrapLobby(id)
     function api:Broadcast(payload)
         return session:Broadcast(payload, api)
     end
+    function api:Announce()
+        return session:Announce(id)
+    end
     function api:Serialize()
         return session:SerializeLobby(id)
     end
@@ -156,9 +160,11 @@ end
 function Session:FireLobbies()
     if self.firingLobbies then return end
     self.firingLobbies = true
-    local list = self:Lobbies()
-    local listeners = copyList(self.lobbyListeners)
-    for i = 1, #listeners do listeners[i](list) end
+    pcall(function()
+        local list = self:Lobbies()
+        local listeners = copyList(self.lobbyListeners)
+        for i = 1, #listeners do listeners[i](list) end
+    end)
     self.firingLobbies = false
 end
 
@@ -193,6 +199,7 @@ end
 function Session:RemoveLobby(id)
     local entry = self.lobbies[id]
     if not entry then return end
+    self:DropLobbyAds(id)
     local mine = (self.joined and self.joined.id == id) or (self.hosted and self.hosted.id == id)
     if mine then self:DropLobbyChannel(entry) end
     self.lobbies[id] = nil
@@ -288,8 +295,9 @@ function Session:LobbyDescriptor(entry)
     }
 end
 
-function Session:Advertise(entry)
-    if not entry or not self.channelId then
+function Session:Advertise(entry, reason)
+    local channelId = self.BoardChannelId and self:BoardChannelId() or self.channelId
+    if not entry or not channelId then
         self.advertisePending = entry or self.advertisePending
         return false
     end
@@ -299,14 +307,32 @@ function Session:Advertise(entry)
     for i = 1, #chunks do
         self:Enqueue({
             text = chunks[i],
-            routes = { { kind = "broadcast", channel = "CHANNEL", target = self.channelId } },
+            routes = { { kind = "broadcast", channel = "CHANNEL", target = channelId } },
             prio = PRIO_DISCOVERY,
         })
     end
     entry.seen = now()
     entry.advertisedAt = now()
+    if reason == "tick" then
+        local delay = entry.adDelay or LOBBY_AD_MIN
+        entry.adDelay = math.min(LOBBY_AD_MAX, delay * 2)
+    else
+        entry.adDelay = LOBBY_AD_MIN
+    end
     self.advertisePending = nil
     return true
+end
+
+function Session:Announce(lobby)
+    local entry
+    if lobby ~= nil then
+        local id = self:ResolveLobbyId(lobby)
+        entry = id and self.lobbies[id]
+    else
+        entry = self.hosted
+    end
+    if not entry or not self.hosted or self.hosted.id ~= entry.id then return false end
+    return self:Advertise(entry)
 end
 
 local function newUuid()
@@ -329,11 +355,47 @@ end
 function Session:LobbyChannelName(id)
     local token = foldLobbyId(id):sub(1, 8)
     if token == "" then token = "lobby" end
-    local prefix = (self.prefix or ""):gsub("[^%w]", "")
-    if prefix == "" then prefix = "L" end
-    local name = prefix .. token
-    if #name > 31 then name = prefix:sub(1, 31 - #token) .. token end
+    -- Must not start with the board channel name. LeaveChannelByName and
+    -- GetChannelName otherwise hit LMPDebug when leaving LMPDebug<hex>.
+    local name = "L" .. token
+    local board = (self.channelName or ""):gsub("[^%w]", ""):lower()
+    if board ~= "" and (name:lower() == board or name:lower():sub(1, #board) == board or board:sub(1, #name) == name:lower()) then
+        name = "M" .. token
+    end
+    if #name > 31 then name = name:sub(1, 31) end
     return name
+end
+
+function Session:DropLobbyAds(id)
+    if not id then return end
+    local i = 1
+    while i <= #self.queue do
+        local item = self.queue[i]
+        local text = item and item.text
+        local kind, lobbyId
+        if type(text) == "string" then
+            local f = fieldsN(text, 3)
+            kind, lobbyId = f[1], f[2]
+        end
+        if kind == "Y" and lobbyId == id then
+            table.remove(self.queue, i)
+        else
+            i = i + 1
+        end
+    end
+    if self.advertisePending and self.advertisePending.id == id then
+        self.advertisePending = nil
+    end
+end
+
+function Session:ForgetListings()
+    local keep = {}
+    if self.hosted then keep[self.hosted.id] = true end
+    if self.joined then keep[self.joined.id] = true end
+    for id in pairs(self.lobbies) do
+        if not keep[id] then self.lobbies[id] = nil end
+    end
+    self:FireLobbies()
 end
 
 function Session:InLobby(id)
@@ -358,9 +420,34 @@ function Session:ResolveLobbyBroadcast(channel)
     return entry
 end
 
+function Session:LobbyChannelId(entry)
+    if not entry or not entry.channelName then return entry and entry.channelId or nil end
+    if GetChannelName then
+        local ok, id, name = pcall(GetChannelName, entry.channelName)
+        if ok and type(id) == "number" and id > 0 and (type(name) ~= "string" or name:lower() == entry.channelName:lower()) then
+            entry.channelId = id
+            return id
+        end
+        if entry.channelId then
+            local okId, seenId, seenName = pcall(GetChannelName, entry.channelId)
+            if okId and type(seenId) == "number" and seenId > 0 and type(seenName) == "string" and seenName:lower() == entry.channelName:lower() then
+                return seenId
+            end
+            entry.channelId = nil
+        end
+    end
+    return entry.channelId
+end
+
 function Session:WantLobbyChannel(entry)
     if not entry then return end
-    entry.channelName = self:LobbyChannelName(entry.id)
+    local name = self:LobbyChannelName(entry.id)
+    if entry.channelName ~= name then
+        entry.joinTries = 0
+        entry.nextJoin = nil
+        entry.channelId = nil
+    end
+    entry.channelName = name
     entry.wantChannel = true
     if not entry.joinTries then entry.joinTries = 0 end
     if not entry.channelWait then entry.channelWait = now() end
@@ -368,40 +455,32 @@ end
 
 function Session:DropLobbyChannel(entry)
     if not entry or not entry.channelName then return end
-    if LeaveChannelByName then pcall(LeaveChannelByName, entry.channelName) end
+    local name = entry.channelName
+    local board = self.channelName
+    if LeaveChannelByName and name ~= board then pcall(LeaveChannelByName, name) end
     entry.wantChannel = false
     entry.channelId = nil
     entry.channelName = nil
     entry.joinTries = 0
     entry.nextJoin = nil
+    if self.TryJoinChannel then self:TryJoinChannel() end
 end
 
 function Session:TryJoinLobbyChannel(entry)
     if not entry or not entry.wantChannel or not entry.channelName then return end
-    if GetChannelName then
-        local ok, id = pcall(GetChannelName, entry.channelName)
-        if ok and type(id) == "number" and id > 0 then
-            entry.channelId = id
-            self:HideNamedChannel(entry.channelName)
-            return
-        end
+    if self:LobbyChannelId(entry) then
+        self:HideNamedChannel(entry.channelName)
+        return
     end
-    if entry.channelId then return end
     if not self:ChannelReady() then return end
     local t = now()
     if entry.nextJoin and t < entry.nextJoin then return end
-    if (entry.joinTries or 0) >= 8 then return end
+    if (entry.joinTries or 0) >= 16 then return end
     entry.joinTries = (entry.joinTries or 0) + 1
-    entry.nextJoin = t + 1
+    entry.nextJoin = t + 0.5
     local join = JoinTemporaryChannel or JoinChannelByName
     if join then pcall(join, entry.channelName) end
-    if GetChannelName then
-        local ok, id = pcall(GetChannelName, entry.channelName)
-        if ok and type(id) == "number" and id > 0 then
-            entry.channelId = id
-            self:HideNamedChannel(entry.channelName)
-        end
-    end
+    if self:LobbyChannelId(entry) then self:HideNamedChannel(entry.channelName) end
 end
 
 function Session:ListLobby(desc)
@@ -433,9 +512,9 @@ function Session:ListLobby(desc)
     entry.spectatorCap = spectatorCap
     entry.watching = entry.watching or {}
     self.lobbyRole = "player"
+    self:Advertise(entry)
     self:WantLobbyChannel(entry)
     self:TryJoinLobbyChannel(entry)
-    self:Advertise(entry)
     self:FireLobby(id)
     return self:WrapLobby(id)
 end
@@ -443,10 +522,11 @@ end
 function Session:DelistLobby()
     local entry = self.hosted
     if not entry then return false end
-    if self.channelId then
+    local channelId = self.BoardChannelId and self:BoardChannelId() or self.channelId
+    if channelId then
         self:Enqueue({
             text = table.concat({ "N", entry.id }, SEP),
-            routes = { { kind = "broadcast", channel = "CHANNEL", target = self.channelId } },
+            routes = { { kind = "broadcast", channel = "CHANNEL", target = channelId } },
             prio = PRIO_DISCOVERY,
         })
     end
@@ -519,9 +599,33 @@ local function contains(self, list, player)
     return false
 end
 
+function Session:TellJoin(player, id, nonce)
+    local seen = {}
+    local function send(target)
+        if not target or seen[target.key] then return end
+        seen[target.key] = true
+        local routes = self:Routes(target, false)
+        if #routes == 0 then return end
+        self:Enqueue({
+            text = table.concat({ "H", id, Crypto:Hex(nonce) }, SEP),
+            routes = routes,
+            prio = PRIO_DATA,
+        })
+    end
+    send(player)
+    send(self:ResolveForeverPlayer(player))
+    send(self:OtherForeverMatch(player))
+end
+
 function Session:OnJoin(player, id, role, proof)
+    id = self:ResolveLobbyId(id) or id
+    player = self:ResolveForeverPlayer(player) or player
     local entry = self.hosted and self.hosted.id == id and self.lobbies[id]
-    if not entry or not player or self:IsMe(player) then return end
+    if not entry or not player then return end
+    if self:IsMe(player) then
+        player = self:OtherForeverMatch(player)
+        if not player or self:IsMe(player) then return end
+    end
     role = role == "S" and "S" or "P"
     if contains(self, entry.members, player) or contains(self, entry.watching, player) then
         self:SendRoster(entry)
@@ -529,31 +633,29 @@ function Session:OnJoin(player, id, role, proof)
     end
     if entry.password and entry.password ~= "" then
         entry.pending = entry.pending or {}
-        local pending = entry.pending[player.key]
-        if not proof or proof == "" or not pending then
+        if not proof or proof == "" then
             if not self:SeatOpen(entry, role) then
                 self:RejectJoin(player, id, role == "S" and "spectators" or "full")
                 return
             end
             local nonce = Crypto:Random(16)
             entry.pending[player.key] = { nonce = nonce, role = role }
-            local routes = self:Routes(player, false)
-            if #routes > 0 then
-                self:Enqueue({
-                    text = table.concat({ "H", id, Crypto:Hex(nonce) }, SEP),
-                    routes = routes,
-                    prio = PRIO_DATA,
-                })
-            end
+            self:TellJoin(player, id, nonce)
             return
         end
-        local expect = Crypto:Hex(Crypto:MAC(entry.password, pending.nonce))
-        role = pending.role or role
-        entry.pending[player.key] = nil
-        if proof ~= expect then
+        local pendingKey, pending
+        for key, rec in pairs(entry.pending) do
+            if rec and rec.nonce and proof == Crypto:Hex(Crypto:MAC(entry.password, rec.nonce)) then
+                pendingKey, pending = key, rec
+                break
+            end
+        end
+        if not pending then
             self:RejectJoin(player, id, "password")
             return
         end
+        role = pending.role or role
+        entry.pending[pendingKey] = nil
     end
     if not self:SeatOpen(entry, role) then
         self:RejectJoin(player, id, role == "S" and "spectators" or "full")
@@ -574,10 +676,12 @@ function Session:OnJoin(player, id, role, proof)
 end
 
 function Session:OnChallenge(player, id, hexNonce)
+    id = self:ResolveLobbyId(id) or id
     local pending = self.pendingJoin
     if not pending or pending.id ~= id or not pending.password or not player then return end
     local entry = self.lobbies[id]
-    if not entry or not entry.hostPlayer or not player:Same(entry.hostPlayer) then return end
+    player = self:ResolveForeverPlayer(player) or player
+    if not entry or not entry.hostPlayer or not self:ForeverRelated(player, entry.hostPlayer) then return end
     local nonce = Crypto:Unhex(hexNonce)
     if not nonce or nonce == "" then return end
     local routes = self:Routes(entry.hostPlayer, false)
@@ -592,14 +696,19 @@ function Session:OnChallenge(player, id, hexNonce)
 end
 
 function Session:OnReject(id, reason)
+    id = self:ResolveLobbyId(id) or id
     if not id or id == "" then return end
     if self.pendingJoin and self.pendingJoin.id == id then self.pendingJoin = nil end
     local entry = self.lobbies[id]
-    if entry and not self:InLobby(id) then entry.password = nil end
+    if entry and not self:InLobby(id) then
+        entry.password = nil
+        self:DropLobbyChannel(entry)
+    end
     self:JoinResult(id, false, (reason and reason ~= "") and reason or "full")
 end
 
 function Session:OnRoster(id, packedPlayers, packedWatchers)
+    id = self:ResolveLobbyId(id) or id
     local members = splitNames(packedPlayers)
     local watching = splitNames(packedWatchers)
     if #members == 0 then return end
@@ -619,7 +728,7 @@ function Session:OnRoster(id, packedPlayers, packedWatchers)
     entry.rev = (entry.rev or 0) + 1
     local role
     for i = 1, #members do
-        local player = self:Intern(members[i])
+        local player = self:Intern(members[i], nil, true)
         if player and self:IsMe(player) then role = "player" end
     end
     for i = 1, #watching do
@@ -653,6 +762,8 @@ function Session:OnRoster(id, packedPlayers, packedWatchers)
 end
 
 function Session:OnLeave(player, id)
+    id = self:ResolveLobbyId(id) or id
+    player = self:ResolveForeverPlayer(player) or player
     local entry = self.hosted and self.hosted.id == id and self.lobbies[id]
     if not entry or not player then return end
     local function keep(list)
@@ -682,7 +793,7 @@ function Session:Join(lobby, opts)
     local entry = id and self.lobbies[id]
     if not entry or not entry.hostPlayer then return false end
     if self.joined and self.joined.id ~= id then return false end
-    if self:IsMe(entry.hostPlayer) then
+    if self:IsMe(entry.hostPlayer) and not self:OtherForeverMatch(entry.hostPlayer) then
         self.joined = entry
         self.hosted = entry
         self.lobbyRole = "player"
@@ -701,6 +812,8 @@ function Session:Join(lobby, opts)
         return false
     end
     self.pendingJoin = { id = id, password = entry.password, spectator = spectator }
+    self:WantLobbyChannel(entry)
+    self:TryJoinLobbyChannel(entry)
     self:Enqueue({
         text = table.concat({ "J", id, spectator and "S" or "P", "" }, SEP),
         routes = routes,
@@ -815,9 +928,10 @@ function Session:OnUpdate()
     self:TryJoinChannel()
     self:TryJoinLobbyChannel(self.joined or self.hosted)
     self:Heartbeat()
-    if self.hosted and self.lobbies[self.hosted.id] and self.channelId then
-        if not self.hosted.advertisedAt or now() - self.hosted.advertisedAt >= LOBBY_AD then
-            self:Advertise(self.hosted)
+    if self.hosted and self.lobbies[self.hosted.id] then
+        local delay = self.hosted.adDelay or LOBBY_AD_MIN
+        if not self.hosted.advertisedAt or now() - self.hosted.advertisedAt >= delay then
+            self:Advertise(self.hosted, "tick")
         end
     end
     if self:PurgeLobbies() then self:FireLobbies() end

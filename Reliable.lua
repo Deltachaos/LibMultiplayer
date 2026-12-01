@@ -273,6 +273,18 @@ function Session:Ingest(player, kind, id, part, parts, checksum, payload, distri
         end
         local ok, value = unpackValue(encoded, box.checksum)
         if ok and lobbyId and self:InLobby(lobbyId) and self.onBroadcast then
+            local stamp = tostring(id)
+            local seen = self.seenLobbyCasts
+            if not seen then
+                seen = {}
+                self.seenLobbyCasts = seen
+            end
+            local t = now()
+            for k, at in pairs(seen) do
+                if t - at > 30 then seen[k] = nil end
+            end
+            if seen[stamp] then return end
+            seen[stamp] = t
             self.onBroadcast(player, value, "LOBBY", self:WrapLobby(lobbyId))
         end
     elseif kind == "Y" then

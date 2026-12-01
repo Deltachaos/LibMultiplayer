@@ -166,6 +166,7 @@ local function newClient(spec)
         friends = spec.friends or {},
         charFriends = spec.charFriends or {},
         channelSender = spec.channelSender,
+        whisperSender = spec.whisperSender,
         channels = {},
         sends = {},
         env = env,
@@ -174,6 +175,7 @@ local function newClient(spec)
         lockdown = nil,
     }
     function client:label()
+        if self.whisperSender then return self.whisperSender end
         if self.session then
             local ok, name = pcall(function() return self.session:MyName() end)
             if ok and name then return name end
@@ -968,6 +970,52 @@ Test.test("lobby password seals broadcasts and spectators use their own seats", 
         end
     end
     assertTrue(encrypted, "lobby broadcast was not encrypted")
+
+    alice.channels[lobby:Channel()] = nil
+    heard.alice = nil
+    assertTrue(lobby:Broadcast({ text = "off-channel" }))
+    advance({ host, alice, carol, bob }, 2)
+    assertEq(heard.alice, "off-channel")
+end)
+
+Test.test("a forever truncated whisper still completes a password join", function()
+    local host = newClient({
+        id = "host", unit = "Deltachaos", surname = "Paladin", regional = true,
+        channelSender = "Deltachaos", whisperSender = "Deltachaos",
+        guild = "guild",
+        roster = {
+            "Deltachaos Paladin-CAMWOWEU4Realm9RPPvP",
+            "Deltachaos Zwerg-CAMWOWEU4Realm9RPPvP",
+        },
+    })
+    local alice = newClient({
+        id = "alice", unit = "Deltachaos", surname = "Zwerg", regional = true,
+        channelSender = "Deltachaos", whisperSender = "Deltachaos",
+        guild = "guild",
+        roster = {
+            "Deltachaos Paladin-CAMWOWEU4Realm9RPPvP",
+            "Deltachaos Zwerg-CAMWOWEU4Realm9RPPvP",
+        },
+    })
+    host.session:EnableChannel("Board")
+    alice.session:EnableChannel("Board")
+    advance({ host, alice }, 0.5)
+    local lobby = host.session:ListLobby({
+        title = "Secret", capacity = 2, password = "secret", info = {},
+    })
+    advance({ host, alice }, 0.5)
+    local listed = alice.session:Lobbies()[1]
+    assertTrue(listed ~= nil, "password lobby was not listed")
+    assertTrue(listed:HasPassword(), "password was not advertised")
+    local accepted = false
+    alice.session:OnJoinResult(function(_, ok)
+        if ok then accepted = true end
+    end)
+    assertTrue(alice.session:Join(listed, "secret"))
+    advance({ host, alice }, 1.5)
+    assertTrue(accepted, "truncated whisper dropped the password challenge")
+    assertEq(lobby:Count(), 2)
+    assertEq(alice.session:Lobbies()[1]:Count(), 2)
 end)
 
 Test.test("OnLobby reports a lobby once when it is first seen", function()
@@ -1082,7 +1130,7 @@ Test.test("a lobby has a uuid and DeserializeLobby restores the seat", function(
     assertEq(host.session:GetLobby(id):Title(), "Keep")
     assertEq(host.session:GetLobby(id:upper():gsub("%-", "")):Title(), "Keep")
     local token = id:gsub("%-", ""):sub(1, 8)
-    assertEq(host.session:LobbyChannelName(id), "MyAddon" .. token)
+    assertEq(host.session:LobbyChannelName(id), "L" .. token)
     advance({ host, alice }, 0.5)
     assertEq(alice.session:GetLobby(id):Title(), "Keep")
     assertTrue(alice.session:Join(alice.session:GetLobby(id), "pw"))
@@ -1114,6 +1162,58 @@ Test.test("a lobby has a uuid and DeserializeLobby restores the seat", function(
     assertTrue(alice2.session:GetLobby(id):Broadcast({ text = "back" }))
     advance({ host, alice2 }, 1)
     assertEq(heard and heard.text, "back")
+end)
+
+local function countLobbyAds(client)
+    local n = 0
+    for i = 1, #client.sends do
+        local send = client.sends[i]
+        if send.distribution == "CHANNEL" and type(send.text) == "string" and send.text:match("^Y\001") then
+            n = n + 1
+        end
+    end
+    return n
+end
+
+Test.test("the host re-advertises on an exponential interval and on announce", function()
+    local host = newClient({ id = "host", unit = "Host" })
+    local alice = newClient({ id = "alice", unit = "Alice" })
+    local late = newClient({ id = "late", unit = "Late" })
+    host.session:EnableChannel("Board")
+    alice.session:EnableChannel("Board")
+    advance({ host, alice }, 0.5)
+    local lobby = host.session:ListLobby({ title = "Repeat", capacity = 3, info = {} })
+    advance({ host, alice }, 0.25)
+    local ads = countLobbyAds(host)
+    assertTrue(ads >= 1, "listing did not advertise")
+    assertEq(#alice.session:Lobbies(), 1)
+    assertTrue(not alice.session:Announce(), "a guest announced")
+    assertTrue(not alice.session:Lobbies()[1]:Announce(), "a guest lobby announced")
+
+    advance({ host, alice }, 1.1)
+    local afterOne = countLobbyAds(host)
+    assertTrue(afterOne > ads, "no advertisement after 1s")
+    ads = afterOne
+    advance({ host, alice }, 2.1)
+    local afterTwo = countLobbyAds(host)
+    assertTrue(afterTwo > ads, "no advertisement after 2s")
+    ads = afterTwo
+
+    assertTrue(lobby:Announce())
+    advance({ host, alice }, 0.5)
+    local afterManual = countLobbyAds(host)
+    assertTrue(afterManual > ads, "Announce did not send")
+    ads = afterManual
+
+    late.session:EnableChannel("Board")
+    advance({ host, alice, late }, 1.5)
+    assertEq(#late.session:Lobbies(), 1, "a late client never saw the lobby")
+
+    assertTrue(alice.session:Join(alice.session:Lobbies()[1]))
+    advance({ host, alice, late }, 0.5)
+    local afterJoin = countLobbyAds(host)
+    assertTrue(afterJoin > ads, "join did not advertise")
+    assertEq(late.session:Lobbies()[1]:Count(), 2)
 end)
 
 Test.test("session serialize round-trips a hosted lobby uuid", function()

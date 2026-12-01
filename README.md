@@ -105,7 +105,7 @@ Broadcasts are best-effort and have no ACK. `nil` sends to guild, the home group
 session:EnableChannel("MyAddon")
 ```
 
-The channel is joined once the channel list is available, or after about a minute, then removed from the default chat frame. A heartbeat runs every 75 seconds. Lobby advertisements are repeated every 30 seconds and cached for 150 seconds. A `"No player named"` whisper echo is watched for 8 seconds, and pong replies are jittered between 0.2 and 1.7 seconds.
+The channel is joined once the channel list is available, or after about a minute, then removed from the default chat frame. A heartbeat runs every 75 seconds. Lobby advertisements start at 1 second, double until 30 seconds, and also fire when someone joins or leaves. Cached ads expire after 150 seconds of silence. A `"No player named"` whisper echo is watched for 8 seconds, and pong replies are jittered between 0.2 and 1.7 seconds.
 
 ## Lobbies
 
@@ -121,6 +121,7 @@ lobby:Broadcast(payload)      -- encrypted when the lobby has a password
 session:Join(lobby)           -- or Join(lobby, "secret")
 session:Join(lobby, { password = "secret", spectator = true })
 session:OnJoinResult(function(id, accepted, reason) end)
+session:Announce()            -- or lobby:Announce(); host only
 session:DelistLobby()
 session:Leave()
 session:Lobbies()
@@ -132,7 +133,7 @@ session:OnLobbies(function(list) end)
 session:OnLobby(function(lobby) end)
 ```
 
-`ListLobby` gives the lobby a UUID from `lobby:Id()`. Advertisements carry that UUID, and `session:GetLobby(uuid)` returns the cached lobby, including after a reload. Hyphens in the UUID are optional for lookup. The hidden lobby channel uses the first eight hex characters of the UUID so the name stays within 31 characters.
+`ListLobby` gives the lobby a UUID from `lobby:Id()`. Advertisements carry that UUID, and `session:GetLobby(uuid)` returns the cached lobby, including after a reload. Hyphens in the UUID are optional for lookup. The hidden lobby channel is `L` plus the first eight hex characters of the UUID so the name stays within 31 characters and does not prefix the board channel. The host advertises immediately, then at 1, 2, 4, … seconds up to 30, and again whenever the roster changes. `session:Announce()` or `lobby:Announce()` sends one advertisement now and restarts that interval. Guests cannot announce.
 
 A session hosts one lobby and sits in one lobby. `ListLobby` while you are a guest of someone else returns nil. Calling it again while you are already the host returns the existing lobby.
 
@@ -142,9 +143,9 @@ A session hosts one lobby and sits in one lobby. `ListLobby` while you are a gue
 
 `Join` is asynchronous. `true` means the request was queued, not that you were accepted. `OnJoinResult` fires with `accepted` and, on failure, `"password"`, `"full"`, `"spectators"`, or `"no-route"`. An empty password is treated as no password. If the advertisement already says the lobby is locked and the password is missing, `Join` returns false and reports `"password"` without sending. A locked lobby asks for a one-time proof of the password. The password itself is not sent, stored in the advertisement, or copied into `info`.
 
-`capacity` counts the host and the seated players. Spectators use `spectators` and do not take a player seat, do not become relay endpoints, and are not listed in `Members()`. Both roles join the lobby channel after the roster includes them, and both can send and receive `lobby:Broadcast`. Leaving or delisting leaves the lobby channel and stays on the board channel. The lobby channel name is the prefix, with non-alphanumeric characters removed, plus the first eight hex characters of the lobby UUID.
+`capacity` counts the host and the seated players. Spectators use `spectators` and do not take a player seat, do not become relay endpoints, and are not listed in `Members()`. Both roles join the lobby channel after the roster includes them, and both can send and receive `lobby:Broadcast`. Leaving or delisting leaves the lobby channel and stays on the board channel. The lobby channel name is `L` plus the first eight hex characters of the lobby UUID so it cannot collide with the board channel.
 
-`lobby:HasPassword()` is the public flag. `Id` is the UUID. `Host`, `Members`, `Count`, `Capacity`, `Title`, `Info`, `IsMine`, `Channel`, `Spectators`, `SpectatorCount`, `SpectatorCapacity`, `IsSpectator`, and `Serialize` describe the cached lobby.
+`lobby:HasPassword()` is the public flag. `Id` is the UUID. `Host`, `Members`, `Count`, `Capacity`, `Title`, `Info`, `IsMine`, `Channel`, `Spectators`, `SpectatorCount`, `SpectatorCapacity`, `IsSpectator`, `Announce`, and `Serialize` describe the cached lobby.
 
 A password seals `lobby:Broadcast` and `Broadcast(payload, "LOBBY")`. LibCrypto derives two keys with HKDF-BLAKE2s, encrypts with ChaCha20, and tags the ciphertext with keyed BLAKE2s. A member without the password, or with the wrong one, does not see the payload. `session:Send` between two players stays a normal reliable message and is not sealed with the lobby password.
 

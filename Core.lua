@@ -37,6 +37,7 @@ Reliable player-to-player messaging, discovery, and lobbies for WoW addons.
     session:Join(lobby, { password = "secret" })
     session:Join(lobby, { password = "secret", spectator = true })
     session:OnJoinResult(function(id, accepted, reason) end)
+    session:Announce()                -- or lobby:Announce(); host only
     session:DelistLobby()
     session:Leave()
     session:Lobbies()
@@ -61,7 +62,7 @@ README.md for the full usage. Run the tests with:
 lua5.1 ../LibUnitWow/run.lua
 ]]
 
-local MAJOR, MINOR = "LibMultiplayer-1.0", 8
+local MAJOR, MINOR = "LibMultiplayer-1.0", 12
 local Lib = LibStub:NewLibrary(MAJOR, MINOR)
 if not Lib then return end
 
@@ -73,7 +74,9 @@ local CHUNK = 80
 local WINDOW = 4
 local BURST, RATE = 8, 4
 local LOBBY_TTL = 150
-local LOBBY_AD = 30
+local LOBBY_AD_MIN = 1
+local LOBBY_AD_MAX = 30
+local LOBBY_AD = LOBBY_AD_MAX
 local HEARTBEAT = 75
 local WHISPER_ECHO = 8
 local PRIO_ACK, PRIO_DATA, PRIO_DISCOVERY, PRIO_BROADCAST = 1, 2, 3, 4
@@ -203,6 +206,8 @@ local ns = {
     BURST = BURST,
     RATE = RATE,
     LOBBY_TTL = LOBBY_TTL,
+    LOBBY_AD_MIN = LOBBY_AD_MIN,
+    LOBBY_AD_MAX = LOBBY_AD_MAX,
     LOBBY_AD = LOBBY_AD,
     HEARTBEAT = HEARTBEAT,
     WHISPER_ECHO = WHISPER_ECHO,

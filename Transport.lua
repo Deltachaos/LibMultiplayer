@@ -185,7 +185,14 @@ function Session:Wire(item)
     elseif route.kind == "whisper" then
         return text, "WHISPER", route.player:Address()
     elseif route.kind == "broadcast" then
-        return text, route.channel, route.target
+        local target = route.target
+        if route.channel == "CHANNEL" and self.channelName and self.BoardChannelId then
+            local board = self:BoardChannelId()
+            if board and (not target or target == self.channelId or target == board) then
+                target = board
+            end
+        end
+        return text, route.channel, target
     end
     return nil
 end

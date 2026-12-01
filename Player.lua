@@ -177,6 +177,55 @@ function Session:WireName(player)
     return player.name
 end
 
+function Session:ForeverRelated(a, b)
+    if not a or not b then return false end
+    if a:Same(b) then return true end
+    if not self:UsesForever() then return false end
+    local pa = foreverCore(a.name or a.heardName or "")
+    local pb = foreverCore(b.name or b.heardName or "")
+    if not (pa[1] and pb[1] and pa[1]:lower() == pb[1]:lower()) then return false end
+    if pa[2] and pb[2] then return pa[2]:lower() == pb[2]:lower() end
+    return true
+end
+
+function Session:OtherForeverMatch(player)
+    if not player or not self:UsesForever() then return nil end
+    local parts = foreverCore(player.name or player.heardName or "")
+    if not parts[1] then return nil end
+    local myKey = self:PlayerKey(self:MyName())
+    local named, nNamed, any, nAny = nil, 0, nil, 0
+    for _, existing in pairs(self.byKey) do
+        if existing.key ~= myKey then
+            local ep = foreverCore(existing.name or existing.heardName or "")
+            if ep[1] and ep[1]:lower() == parts[1]:lower() then
+                if not (parts[2] and ep[2] and parts[2]:lower() ~= ep[2]:lower()) then
+                    nAny = nAny + 1
+                    any = existing
+                    if ep[2] then
+                        nNamed = nNamed + 1
+                        named = existing
+                    end
+                end
+            end
+        end
+    end
+    if nNamed == 1 then return named end
+    if nAny == 1 then return any end
+    return nil
+end
+
+function Session:ResolveForeverPlayer(player)
+    if not player or not self:UsesForever() then return player end
+    local parts = foreverCore(player.name or player.heardName or "")
+    if not parts[1] or parts[2] then return player end
+    local match = self:OtherForeverMatch(player)
+    if not match or match.key == player.key then return player end
+    if player.heardName and not match.heardName then match.heardName = player.heardName end
+    if player.direct then match.direct = true end
+    if player.onChannel then match.onChannel = true end
+    return match
+end
+
 function Session:Intern(name, heard, noExpand)
     if type(name) ~= "string" or name == "" or secret(name) then return nil end
     name = trim(name)
