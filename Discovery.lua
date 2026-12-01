@@ -28,6 +28,7 @@ local PRIO_ACK = ns.PRIO_ACK
 local PRIO_DATA = ns.PRIO_DATA
 local PRIO_DISCOVERY = ns.PRIO_DISCOVERY
 local PRIO_BROADCAST = ns.PRIO_BROADCAST
+local foreverCore = ns.foreverCore
 
 function Session:Dispatch(player, text, distribution)
     if type(text) ~= "string" or text == "" then return end
@@ -117,6 +118,14 @@ function Session:OnRelay(eventSender, targetName, originName, inner)
     })
 end
 
+local function foreverExtends(shortPlayer, fullPlayer)
+    if not foreverCore or not shortPlayer or not fullPlayer then return false end
+    local short = foreverCore(shortPlayer.heardName or shortPlayer.name or "")
+    local full = foreverCore(fullPlayer.name or "")
+    return short[1] and full[1] and not short[2] and full[2]
+        and short[1]:lower() == full[1]:lower()
+end
+
 function Session:OnPing(player, text, distribution)
     local parts = fieldsN(text, 4)
     local nonce, name, faction = parts[2], parts[3], parts[4]
@@ -124,7 +133,9 @@ function Session:OnPing(player, text, distribution)
         local heard = (distribution == "WHISPER" or distribution == "BN") and player and player.heardName or nil
         local who = self:Intern(name, heard)
         if who and player and who.key ~= player.key and distribution ~= "BN" then
-            who = player
+            if not (self:UsesForever() and foreverExtends(player, who)) then
+                who = player
+            end
         end
         player = who or player
     end
@@ -132,15 +143,24 @@ function Session:OnPing(player, text, distribution)
     if player and distribution == "BN" and player.gameAccountID then
         self.byGame[player.gameAccountID] = player
     end
-    if not player or self:IsMe(player) then return end
+    if player and self:IsMe(player) then return end
     local me = self:Me()
     local reply = table.concat({ "O", nonce or "", me and self:MyName() or "", self:Faction() }, SEP)
     local delay = 0.2 + math.random() * 1.5
     self:After(delay, function()
-        if self:IsMe(player) then return end
+        if player and self:IsMe(player) then return end
+        local routes
+        if distribution == "CHANNEL" and self.channelId then
+            routes = { { kind = "broadcast", channel = "CHANNEL", target = self.channelId } }
+        elseif distribution == "GUILD" or distribution == "PARTY" or distribution == "RAID" then
+            routes = { { kind = "broadcast", channel = distribution } }
+        elseif player then
+            routes = self:Routes(player, false)
+        end
+        if not routes or #routes == 0 then return end
         self:Enqueue({
             text = reply,
-            routes = self:Routes(player, false),
+            routes = routes,
             prio = PRIO_DISCOVERY,
         })
     end)
@@ -153,7 +173,7 @@ function Session:OnPong(player, text, distribution)
         local who = self:Intern(name)
         if who then player = who end
     end
-    if not player then return end
+    if not player or self:IsMe(player) then return end
     if faction and faction ~= "" then player.faction = faction end
     if distribution == "BN" and player.gameAccountID then self.byGame[player.gameAccountID] = player end
     self:Enrich(player)

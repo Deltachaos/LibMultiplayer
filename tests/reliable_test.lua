@@ -128,9 +128,13 @@ function world:route(from, prefix, text, distribution, target)
                 okDist = type(name) == "string" and from.channels[name] ~= nil and other.channels[name] ~= nil
             end
             if okDist then
+                local sender = from:label()
+                if distribution == "CHANNEL" and from.channelSender then
+                    sender = from.channelSender
+                end
                 local packet = {
                     to = other, event = "CHAT_MSG_ADDON", prefix = prefix, text = wire,
-                    distribution = distribution, sender = from:label(),
+                    distribution = distribution, sender = sender,
                 }
                 if self.holdD and kindOf(wire) == "D" then
                     self.held[#self.held + 1] = packet
@@ -161,6 +165,7 @@ local function newClient(spec)
         gameAccountID = spec.gameAccountID,
         friends = spec.friends or {},
         charFriends = spec.charFriends or {},
+        channelSender = spec.channelSender,
         channels = {},
         sends = {},
         env = env,
@@ -561,6 +566,30 @@ Test.test("guild discovery merges a battlenet friend and sends game data", funct
         if alice.sends[i].distribution == "BN" and kindOf(alice.sends[i].text) == "D" then sawBN = true end
     end
     assertTrue(sawBN, "data was not sent as game data")
+end)
+
+Test.test("channel discovery finds a forever peer when the sender is first-name only", function()
+    local alice = newClient({
+        id = "alice", unit = "Deltachaos", surname = "Zwerg", regional = true,
+        channelSender = "Deltachaos",
+    })
+    local bob = newClient({
+        id = "bob", unit = "Deltachaos", surname = "Paladin", regional = true,
+        channelSender = "Deltachaos",
+    })
+    alice.session:EnableChannel("Board")
+    bob.session:EnableChannel("Board")
+    advance({ alice, bob }, 0.5)
+    local found
+    alice.session:Discover({
+        where = { "channel" },
+        wait = 3,
+        onPlayer = function(player) found = player end,
+    })
+    advance({ alice, bob }, 4)
+    assertTrue(found ~= nil, "no channel peer")
+    assertEq(found:DisplayName(), "Deltachaos Paladin")
+    assertTrue(found:Same(alice.session:Player("Deltachaos Paladin")))
 end)
 
 Test.test("other faction on the channel is addressed there", function()

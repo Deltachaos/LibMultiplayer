@@ -78,6 +78,7 @@ local function foreverCore(name)
     end
     return parts
 end
+ns.foreverCore = foreverCore
 
 function Session:ExpandSurname(char)
     if not char or char:find("%s") or char:find("%-") then return char end

@@ -53,7 +53,7 @@ README.md for the full usage. Run the tests with:
 lua5.1 ../LibUnitWow/run.lua
 ]]
 
-local MAJOR, MINOR = "LibMultiplayer-1.0", 2
+local MAJOR, MINOR = "LibMultiplayer-1.0", 3
 local Lib = LibStub:NewLibrary(MAJOR, MINOR)
 if not Lib then return end
 
