@@ -4,7 +4,7 @@ Reliable player-to-player messaging, discovery, and lobbies for WoW addons.
 
     local session = LibStub("LibMultiplayer-1.0"):New({
         prefix = "MyAddon",          -- 1-16 characters, the addon message prefix
-        timeout = 60,                -- seconds a reliable message may stay unacked
+        timeout = 10,                -- seconds a reliable message may stay unacked
         backoff = 2,                 -- first retry delay
         backoffFactor = 2,
         backoffMax = 30,
@@ -62,7 +62,7 @@ README.md for the full usage. Run the tests with:
 lua5.1 ../LibUnitWow/run.lua
 ]]
 
-local MAJOR, MINOR = "LibMultiplayer-1.0", 12
+local MAJOR, MINOR = "LibMultiplayer-1.0", 13
 local Lib = LibStub:NewLibrary(MAJOR, MINOR)
 if not Lib then return end
 
@@ -233,7 +233,7 @@ local function newSession(opts)
     local session = setmetatable({
         opts = opts,
         prefix = opts.prefix,
-        timeout = opts.timeout or 60,
+        timeout = opts.timeout or 10,
         backoff = opts.backoff or 2,
         backoffFactor = opts.backoffFactor or 2,
         backoffMax = opts.backoffMax or 30,

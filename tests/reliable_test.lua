@@ -400,6 +400,25 @@ Test.test("duplicate data is delivered once and acked twice", function()
     assertTrue(acks >= 2, "duplicate was acked again")
 end)
 
+Test.test("the default timeout is 10 seconds and can be shortened while waiting", function()
+    local alice = newClient({ id = "alice", unit = "Alice" })
+    assertEq(alice.session:Timeout(), 10)
+    local bob = newClient({ id = "bob", unit = "Bob", opts = opts({ timeout = 30 }) })
+    assertEq(bob.session:Timeout(), 30)
+    world.holdD = true
+    local timed = false
+    assertTrue(bob.session:Send(bob.session:Player("Alice"), "lost", {
+        onTimeout = function() timed = true end,
+    }))
+    advance({ bob }, 2)
+    assertTrue(not timed, "timed out before the limit was shortened")
+    assertEq(bob.session:Timeout(1), 1)
+    advance({ bob }, 0.5)
+    assertTrue(timed, "shortened timeout did not apply to the waiting message")
+    world.holdD = false
+    world.held = {}
+end)
+
 Test.test("timeout sends a gap and the next message still arrives", function()
     local alice = newClient({ id = "alice", unit = "Alice", opts = opts({ timeout = 5 }) })
     local bob = newClient({ id = "bob", unit = "Bob" })

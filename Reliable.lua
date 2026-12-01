@@ -115,6 +115,13 @@ function Session:TransmitReliable(stream, msg)
     end
 end
 
+function Session:Timeout(seconds)
+    if seconds == nil then return self.timeout end
+    if type(seconds) ~= "number" or seconds < 0 then return self.timeout end
+    self.timeout = seconds
+    return self.timeout
+end
+
 function Session:PumpReliable()
     local blocked = self:IsBlocked()
     local t = now()
