@@ -74,11 +74,11 @@ session:OnMessage(function(player, payload) end)
 session:OnGap(function(player, seq) end)
 ```
 
-Payloads are LibSerialize, then LibDeflate. Each message is split into 80-byte chunks, ordered per player, and acknowledged with an Adler32 checksum of the serialized payload. A checksum mismatch is not acknowledged and is not delivered. A duplicate is delivered once and acknowledged again. The receive window is 4. After the absolute timeout the sender emits a gap, `OnGap` fires, and later messages still arrive. ACKs and gaps are themselves best-effort.
+Payloads are LibSerialize, then LibDeflate. Each message is split into 80-byte chunks, ordered per player, and acknowledged with an Adler32 checksum of the serialized payload. A checksum mismatch is not acknowledged and is not delivered. A duplicate is delivered once and acknowledged again. The receive window is 4. While it is waiting for an acknowledgement it is resent on the backoff schedule, starting at 2 seconds and doubling up to 30. The give-up clock starts when the message is first handed to the transport, not when it is queued. Time spent throttled, in combat, or still waiting behind the send window does not count. After that limit the sender emits a gap, `OnGap` fires, and later messages still arrive. ACKs and gaps are themselves best-effort.
 
 `onFail` reasons include `"trial"`, `"no-route"`, `"serialize"`, and `"offline"`.
 
-`session:Timeout()` is the current limit in seconds. `session:Timeout(seconds)` changes it immediately, including messages that are already waiting for an acknowledgement. A message times out when it has been unacked for that many seconds, measured from when it was queued.
+`session:Timeout()` is the current limit in seconds. `session:Timeout(seconds)` changes it immediately, including messages that are already waiting for an acknowledgement. A message times out when it has been unacked for that many seconds after it was first sent. A message that is still queued does not time out.
 
 ## Reload
 

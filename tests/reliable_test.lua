@@ -495,6 +495,25 @@ Test.test("timeout sends a gap and the next message still arrives", function()
     assertEq(got[1], "next")
 end)
 
+Test.test("a held queue keeps retrying instead of sending a gap", function()
+    local alice = newClient({ id = "alice", unit = "Alice", opts = opts({ timeout = 5 }) })
+    local bob = newClient({ id = "bob", unit = "Bob" })
+    local got, gaps, timed = {}, {}, false
+    bob.session:OnMessage(function(_, payload) got[#got + 1] = payload end)
+    bob.session:OnGap(function(_, seq) gaps[#gaps + 1] = seq end)
+    alice.session.sendHold = world.time + 30
+    assertTrue(alice.session:Send(alice.session:Player("Bob"), "later", {
+        onTimeout = function() timed = true end,
+    }))
+    advance({ alice, bob }, 6)
+    assertTrue(not timed, "timed out while the queue was held")
+    assertEq(#gaps, 0)
+    alice.session.sendHold = nil
+    advance({ alice, bob }, 1)
+    assertEq(got[1], "later")
+    assertTrue(not timed)
+end)
+
 Test.test("retries use exponential backoff", function()
     local alice = newClient({ id = "alice", unit = "Alice", opts = opts({ timeout = 120 }) })
     local bob = newClient({ id = "bob", unit = "Bob" })

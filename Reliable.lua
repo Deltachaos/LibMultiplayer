@@ -79,11 +79,13 @@ function Session:TransmitReliable(stream, msg)
         self:DropGroup(msg.group)
     end
     msg.state = "sending"
+    if not msg.triedAt then msg.triedAt = now() end
     local chunks = chunkWire("D", msg.seq, msg.encoded, msg.checksum)
     local group = { left = #chunks, failed = false }
     group.onDone = function()
         if msg.state ~= "sending" then return end
         msg.state = "inflight"
+        if not msg.sentAt then msg.sentAt = now() end
         msg.tries = msg.tries + 1
         msg.nextTry = now() + self:Delay(msg.tries)
     end
@@ -126,15 +128,27 @@ function Session:Timeout(seconds)
     return self.timeout
 end
 
+function Session:TransportHeld()
+    return self:IsBlocked() or (self.sendHold and now() < self.sendHold)
+end
+
 function Session:PumpReliable()
     local blocked = self:IsBlocked()
     local t = now()
+    local held = self:TransportHeld()
     for _, stream in pairs(self.out) do
         for _, msg in pairs(stream.pending) do
-            if msg.state ~= "done" and t - msg.created >= self.timeout then
-                self:FinishTimeout(stream, msg)
-            elseif msg.state == "inflight" and t >= msg.nextTry then
-                msg.state = "wait"
+            if msg.state ~= "done" and held then
+                -- Queue time and throttle waits are not delivery attempts.
+                if msg.sentAt then msg.sentAt = t end
+                if msg.triedAt then msg.triedAt = t end
+            elseif msg.state ~= "done" then
+                local stamp = msg.sentAt or msg.triedAt
+                if stamp and t - stamp >= self.timeout then
+                    self:FinishTimeout(stream, msg)
+                elseif msg.state == "inflight" and t >= msg.nextTry then
+                    msg.state = "wait"
+                end
             end
         end
         if not blocked then
