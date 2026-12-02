@@ -57,6 +57,7 @@ end
 
 function Session:FinishTimeout(stream, msg)
     if msg.state == "done" then return end
+    if self.debug then self:Log("timeout #%s to %s", tostring(msg.seq), self:Who(stream.player)) end
     msg.state = "done"
     if msg.group then
         msg.group.failed = true
@@ -87,6 +88,9 @@ function Session:TransmitReliable(stream, msg)
         msg.nextTry = now() + self:Delay(msg.tries)
     end
     group.onFail = function(reason)
+        if self.debug then
+            self:Log("send #%s to %s failed: %s", tostring(msg.seq), self:Who(stream.player), tostring(reason))
+        end
         if msg.state == "done" then return end
         if reason == "offline" then
             msg.state = "done"
@@ -149,15 +153,18 @@ function Session:Send(player, payload, callbacks)
     callbacks = callbacks or {}
     if type(player) == "string" then player = self:Player(player) end
     if self:IsTrial() then
+        if self.debug then self:Log("send to %s failed: trial", self:Who(player)) end
         if callbacks.onFail then callbacks.onFail(player, "trial") end
         return false
     end
     if not player or self:IsMe(player) then
+        if self.debug then self:Log("send to %s failed: no-route", self:Who(player)) end
         if callbacks.onFail then callbacks.onFail(player, "no-route") end
         return false
     end
     local okPack, encoded, checksum = pcall(packValue, payload)
     if not okPack then
+        if self.debug then self:Log("send to %s failed: serialize", self:Who(player)) end
         if callbacks.onFail then callbacks.onFail(player, "serialize") end
         return false
     end
@@ -173,6 +180,7 @@ function Session:Send(player, payload, callbacks)
         state = "wait",
         callbacks = callbacks,
     }
+    if self.debug then self:Log("send #%s to %s %s", tostring(stream.seq), self:Who(player), self:Brief(payload)) end
     return true
 end
 
@@ -206,7 +214,11 @@ function Session:HandleData(player, seq, checksum, encoded)
     seq = tonumber(seq)
     if not seq then return end
     local ok, value = unpackValue(encoded, checksum)
-    if not ok then return end
+    if not ok then
+        if self.debug then self:Log("recv #%s from %s failed: checksum", tostring(seq), self:Who(player)) end
+        return
+    end
+    if self.debug then self:Log("recv #%s from %s %s", tostring(seq), self:Who(player), self:Brief(value)) end
     self:SendAck(player, seq, checksum)
     local stream = self:InStream(player)
     if seq < stream.expect then return end
@@ -219,7 +231,11 @@ function Session:HandleAck(player, seq, checksum)
     if not stream then return end
     local msg = stream.pending[tonumber(seq)]
     if not msg or msg.state == "done" then return end
-    if tonumber(msg.checksum) ~= tonumber(checksum) then return end
+    if tonumber(msg.checksum) ~= tonumber(checksum) then
+        if self.debug then self:Log("ack #%s from %s failed: checksum", tostring(seq), self:Who(player)) end
+        return
+    end
+    if self.debug then self:Log("ack #%s from %s", tostring(seq), self:Who(player)) end
     if msg.group then
         msg.group.failed = true
         self:DropGroup(msg.group)
@@ -235,6 +251,7 @@ function Session:HandleGap(player, seq)
     if not seq then return end
     local stream = self:InStream(player)
     if seq < stream.expect then return end
+    if self.debug then self:Log("gap #%s from %s", tostring(seq), self:Who(player)) end
     stream.gaps[seq] = true
     self:Drain(player, stream)
 end
@@ -264,6 +281,7 @@ function Session:Ingest(player, kind, id, part, parts, checksum, payload, distri
         self:HandleData(player, id, box.checksum, encoded)
     elseif kind == "B" then
         local ok, value = unpackValue(encoded, box.checksum)
+        if self.debug then self:Log("broadcast from %s %s", self:Who(player), ok and self:Brief(value) or "bad") end
         if ok and self.onBroadcast then self.onBroadcast(player, value, channel or "CHANNEL") end
     elseif kind == "C" then
         local lobbyId = box.lobby
@@ -292,11 +310,16 @@ function Session:Ingest(player, kind, id, part, parts, checksum, payload, distri
             end
             if seen[stamp] then return end
             seen[stamp] = t
+            if self.debug then self:Log("lobby cast from %s %s", self:Who(player), self:Brief(value)) end
             self.onBroadcast(player, value, "LOBBY", self:WrapLobby(lobbyId))
         end
     elseif kind == "Y" then
         local ok, value = unpackValue(encoded, box.checksum)
-        if ok then self:UpsertLobby(value, false) end
+        if not ok then
+            if self.debug then self:Log("lobby ad from %s bad", self:Who(player)) end
+            return
+        end
+        self:UpsertLobby(value, false)
     end
 end
 

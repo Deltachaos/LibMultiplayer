@@ -147,6 +147,47 @@ function world:route(from, prefix, text, distribution, target)
     return 0
 end
 
+function world:routeChat(from, text, chatType, target)
+    if chatType == "WHISPER" then
+        local to = findClient(target)
+        if to then to:event("CHAT_MSG_WHISPER", text, from:label()) end
+        return 0
+    end
+    for i = 1, #self.clients do
+        local other = self.clients[i]
+        if other ~= from then
+            local okDist = false
+            if chatType == "GUILD" then okDist = other.guild and other.guild == from.guild
+            elseif chatType == "PARTY" or chatType == "RAID" then okDist = other.grouped and from.grouped
+            elseif chatType == "CHANNEL" then
+                local name = type(target) == "number" and self.channelById[target] or target
+                okDist = type(name) == "string" and from.channels[name] ~= nil and other.channels[name] ~= nil
+            end
+            if okDist then
+                local sender = from:label()
+                if chatType == "CHANNEL" and from.channelSender then sender = from.channelSender end
+                other:event("CHAT_MSG_" .. chatType, text, sender)
+            end
+        end
+    end
+    return 0
+end
+
+function world:routeBnWhisper(from, text, accountID)
+    local to
+    for i = 1, #self.clients do
+        local client = self.clients[i]
+        if client.bnetAccountID == accountID or client.gameAccountID == accountID then
+            to = client
+            break
+        end
+    end
+    if to then
+        to:event("CHAT_MSG_BN_WHISPER", text, from.unit, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, from.bnetAccountID or from.gameAccountID)
+    end
+    return true
+end
+
 local function newClient(spec)
     spec = spec or {}
     local env = { _G = nil }
@@ -163,6 +204,7 @@ local function newClient(spec)
         guild = spec.guild,
         grouped = spec.grouped,
         gameAccountID = spec.gameAccountID,
+        bnetAccountID = spec.bnetAccountID,
         friends = spec.friends or {},
         charFriends = spec.charFriends or {},
         channelSender = spec.channelSender,
@@ -275,6 +317,7 @@ local function newClient(spec)
         RegisterAddonMessagePrefix = function() end,
         SendAddonMessage = function(prefix, text, distribution, target)
             client.sends[#client.sends + 1] = { prefix = prefix, text = text, distribution = distribution, target = target, at = world.time }
+            if client.addonResult then return client.addonResult end
             return world:route(client, prefix, text, distribution, target)
         end,
     }
@@ -293,10 +336,22 @@ local function newClient(spec)
         end,
         SendGameData = function(gameAccountID, prefix, text)
             client.sends[#client.sends + 1] = { prefix = prefix, text = text, distribution = "BN", target = gameAccountID, at = world.time }
+            if client.bnResult then return client.bnResult end
             return world:route(client, prefix, text, "BN", gameAccountID)
         end,
     }
     function env.BNGetNumFriends() return #client.friends end
+    function env.SendChatMessage(text, chatType, _, target)
+        client.sends[#client.sends + 1] = { text = text, distribution = chatType, target = target, chat = true, at = world.time }
+        if chatType == "WHISPER" and world.fail[client.id .. "->" .. tostring(target)] then
+            return world.fail[client.id .. "->" .. tostring(target)]
+        end
+        return world:routeChat(client, text, chatType, target)
+    end
+    function env.BNSendWhisper(accountID, text)
+        client.sends[#client.sends + 1] = { text = text, distribution = "BN_WHISPER", target = accountID, chat = true, at = world.time }
+        return world:routeBnWhisper(client, text, accountID)
+    end
     env.C_FriendList = {
         GetNumFriends = function() return #client.charFriends end,
         GetFriendInfoByIndex = function(index) return client.charFriends[index] end,
@@ -758,6 +813,9 @@ Test.test("lobby cache lists, drops a delist, and drops silence", function()
     host.session:ListLobby({ title = "Quiet", capacity = 4, info = {} })
     advance({ host, watcher }, 0.5)
     assertEq(#watcher.session:Lobbies(), 1)
+    for i = #world.clients, 1, -1 do
+        if world.clients[i] == host then table.remove(world.clients, i) end
+    end
     advance({ watcher }, 151)
     assertEq(#watcher.session:Lobbies(), 0, "silent lobby stayed cached")
 end)
@@ -1250,4 +1308,344 @@ Test.test("session serialize round-trips a hosted lobby uuid", function()
     assertTrue(host2.session:Deserialize(snap))
     assertEq(host2.session:GetLobby(id):Title(), "Hosted")
     assertTrue(host2.session:GetLobby(id):IsMine())
+end)
+
+local function countSends(client, pred)
+    local n = 0
+    for i = 1, #client.sends do
+        if pred(client.sends[i]) then n = n + 1 end
+    end
+    return n
+end
+
+Test.test("a failed addon message is retried as a prefixed whisper", function()
+    local alice = newClient({ id = "alice", unit = "Alice" })
+    local bob = newClient({ id = "bob", unit = "Bob" })
+    alice.addonResult = 9
+    local got
+    bob.session:OnMessage(function(_, payload) got = payload end)
+    assertTrue(alice.session:Send(alice.session:Player("Bob-Stormrage"), { hi = 1 }))
+    advance({ alice, bob }, 1)
+    assertEq(got.hi, 1)
+    assertTrue(countSends(alice, function(send) return send.chat ~= true and send.distribution == "WHISPER" end) >= 1)
+    local chatBefore = countSends(alice, function(send) return send.chat == true end)
+    assertTrue(chatBefore >= 1)
+    local addonBefore = countSends(alice, function(send) return send.chat ~= true end)
+    got = nil
+    assertTrue(alice.session:Send(alice.session:Player("Bob"), { hi = 2 }))
+    advance({ alice, bob }, 1)
+    assertEq(got.hi, 2)
+    assertEq(countSends(alice, function(send) return send.chat ~= true end), addonBefore)
+    assertTrue(countSends(alice, function(send) return send.chat == true end) > chatBefore)
+    assertTrue(alice.lib._chatFilter(nil, "CHAT_MSG_WHISPER", "[MyAddon]secret"))
+    assertTrue(alice.lib._chatFilter(nil, "CHAT_MSG_BN_WHISPER", "[MyAddon]secret"))
+    assertEq(alice.lib._chatFilter(nil, "CHAT_MSG_WHISPER", "hello"), false)
+end)
+
+Test.test("addon throttling does not switch to chat", function()
+    local alice = newClient({ id = "alice", unit = "Alice" })
+    local bob = newClient({ id = "bob", unit = "Bob" })
+    alice.addonResult = 3
+    assertTrue(alice.session:Send(alice.session:Player("Bob"), { hi = 1 }))
+    advance({ alice, bob }, 0.5)
+    assertEq(countSends(alice, function(send) return send.chat == true end), 0)
+    assertTrue(countSends(alice, function(send) return send.distribution == "WHISPER" end) >= 1)
+end)
+
+Test.test("a failed battlenet game data send uses BNSendWhisper", function()
+    local alice = newClient({
+        id = "alice", unit = "Alice", gameAccountID = 10, bnetAccountID = 1,
+        friends = { bnFriend("Bob#1234", 2, "Bob", 20) },
+    })
+    local bob = newClient({
+        id = "bob", unit = "Bob", gameAccountID = 20, bnetAccountID = 2,
+        friends = { bnFriend("Alice#9999", 1, "Alice", 10) },
+    })
+    alice.bnResult = 9
+    local got
+    bob.session:OnMessage(function(_, payload) got = payload end)
+    assertTrue(alice.session:Send(alice.session:Player("Bob-Stormrage"), { hi = 1 }))
+    advance({ alice, bob }, 1)
+    assertEq(got.hi, 1)
+    assertTrue(countSends(alice, function(send) return send.distribution == "BN" end) >= 1)
+    local whispers = countSends(alice, function(send) return send.distribution == "BN_WHISPER" end)
+    assertTrue(whispers >= 1)
+    local gameBefore = countSends(alice, function(send) return send.distribution == "BN" end)
+    got = nil
+    assertTrue(alice.session:Send(alice.session:Player("Bob"), { hi = 2 }))
+    advance({ alice, bob }, 1)
+    assertEq(got.hi, 2)
+    assertEq(countSends(alice, function(send) return send.distribution == "BN" end), gameBefore)
+    assertTrue(countSends(alice, function(send) return send.distribution == "BN_WHISPER" end) > whispers)
+end)
+
+local function countPings(client)
+    return countSends(client, function(send) return kindOf(send.text) == "P" end)
+end
+
+Test.test("a throttle pauses the rest of the queue", function()
+    local alice = newClient({ id = "alice", unit = "Alice" })
+    local bob = newClient({ id = "bob", unit = "Bob" })
+    alice.addonResult = 3
+    assertTrue(alice.session:Send(alice.session:Player("Bob"), { n = 1 }))
+    assertTrue(alice.session:Send(alice.session:Player("Bob"), { n = 2 }))
+    advance({ alice, bob }, 0.3)
+    assertEq(countSends(alice, function(send) return kindOf(send.text) == "D" end), 1)
+end)
+
+Test.test("discovery asks one friend at a time", function()
+    local friends = {}
+    for i = 1, 5 do
+        friends[i] = { connected = true, name = "Friend" .. i .. "-Stormrage" }
+    end
+    local alice = newClient({ id = "alice", unit = "Alice", charFriends = friends })
+    alice.session:Discover({ where = { "friends" }, wait = 1 })
+    advance({ alice }, 0.4)
+    assertEq(countPings(alice), 1)
+    advance({ alice }, 1.6)
+    assertEq(countPings(alice), 2)
+end)
+
+Test.test("an answered player is cached and not asked again", function()
+    local friends = { { connected = true, name = "Bob-Stormrage" } }
+    local alice = newClient({ id = "alice", unit = "Alice", charFriends = friends })
+    local bob = newClient({ id = "bob", unit = "Bob" })
+    local found
+    alice.session:Discover({
+        where = { "friends" },
+        wait = 3,
+        onPlayer = function(player) found = player end,
+    })
+    advance({ alice, bob }, 3)
+    assertEq(found:DisplayName(), "Bob")
+    assertEq(countPings(alice), 1)
+    local again
+    alice.session:Discover({
+        where = { "friends" },
+        wait = 1,
+        onPlayer = function(player) again = player end,
+    })
+    advance({ alice, bob }, 0.4)
+    assertEq(again:DisplayName(), "Bob")
+    assertEq(countPings(alice), 1, "cached player was pinged again")
+
+    friends[1].connected = false
+    local offline
+    alice.session:Discover({
+        where = { "friends" },
+        wait = 1,
+        onPlayer = function(player) offline = player end,
+    })
+    advance({ alice }, 0.4)
+    assertTrue(offline == nil, "offline cache was reported")
+    assertEq(alice.session:Player("Bob").online, false)
+    assertEq(countPings(alice), 1)
+
+    local snap = alice.session:Serialize()
+    assertTrue(type(snap.discovery[1].accepted) == "number")
+    local restored = newClient({ id = "restored", unit = "Alice", charFriends = { { connected = true, name = "Bob-Stormrage" } } })
+    assertTrue(restored.session:Deserialize(snap))
+    local fromCache
+    restored.session:Discover({
+        where = { "friends" },
+        wait = 1,
+        onPlayer = function(player) fromCache = player end,
+    })
+    advance({ restored }, 0.4)
+    assertEq(fromCache:DisplayName(), "Bob")
+    assertEq(countPings(restored), 0, "restored cache sent a ping")
+end)
+
+Test.test("a player who did not answer can be asked after an hour", function()
+    local friends = { { connected = true, name = "Friend1-Stormrage" } }
+    local alice = newClient({ id = "alice", unit = "Alice", charFriends = friends })
+    alice.session:Discover({ where = { "friends" }, wait = 1 })
+    advance({ alice }, 0.4)
+    assertEq(countPings(alice), 1)
+    alice.session:Discover({ where = { "friends" }, wait = 1 })
+    advance({ alice }, 0.4)
+    assertEq(countPings(alice), 1, "asked again inside the hour")
+    local player = alice.session:Player("Friend1-Stormrage")
+    local rec = alice.session.discoverCache[player.key]
+    rec.asked = alice.session:WallTime() - (60 * 60 + 5)
+    rec.accepted = nil
+    alice.session:Discover({ where = { "friends" }, wait = 1 })
+    advance({ alice }, 0.4)
+    assertEq(countPings(alice), 2)
+end)
+
+local function chatBodyKind(send)
+    if send.chat ~= true or type(send.text) ~= "string" then return nil end
+    local body = send.text:match("^%[[^%]]+%](.*)")
+    if not body then return nil end
+    return body:sub(1, 1)
+end
+
+Test.test("discovery does not fall back to chat", function()
+    local alice = newClient({ id = "alice", unit = "Alice", guild = "Guild" })
+    alice.addonResult = 9
+    alice.session:Discover({ where = { "guild" }, wait = 1 })
+    advance({ alice }, 0.1)
+    assertEq(countSends(alice, function(send) return send.chat ~= true and send.distribution == "GUILD" and kindOf(send.text) == "P" end), 1)
+    assertEq(countSends(alice, function(send) return chatBodyKind(send) == "P" end), 0)
+    assertTrue(not alice.lib.chatFallback)
+    alice.addonResult = nil
+    assertTrue(alice.session:Send(alice.session:Player("Bob"), { hi = 1 }))
+    advance({ alice }, 0.5)
+    assertEq(countSends(alice, function(send) return send.chat == true and chatBodyKind(send) ~= "S" end), 0)
+end)
+
+Test.test("discovery stays on the addon api after chat fallback is latched", function()
+    local friends = { { connected = true, name = "Bob-Stormrage" } }
+    local alice = newClient({ id = "alice", unit = "Alice", charFriends = friends })
+    local bob = newClient({ id = "bob", unit = "Bob" })
+    alice.addonResult = 9
+    assertTrue(alice.session:Send(alice.session:Player("Bob"), { hi = 1 }))
+    advance({ alice, bob }, 1)
+    assertTrue(alice.lib.chatFallback == true)
+    alice.addonResult = nil
+    local addonBefore = countSends(alice, function(send) return send.chat ~= true end)
+    alice.session:Discover({ where = { "friends" }, wait = 1 })
+    advance({ alice, bob }, 0.1)
+    assertTrue(countSends(alice, function(send) return send.chat ~= true and kindOf(send.text) == "P" end) >= 1)
+    assertEq(countSends(alice, function(send) return chatBodyKind(send) == "P" end), 0)
+    assertTrue(countSends(alice, function(send) return send.chat ~= true end) > addonBefore)
+    local addonAfter = countSends(alice, function(send) return send.chat ~= true end)
+    assertTrue(alice.session:Send(alice.session:Player("Bob"), { hi = 2 }))
+    advance({ alice, bob }, 1)
+    assertEq(countSends(alice, function(send) return send.chat ~= true end), addonAfter)
+end)
+
+Test.test("discovery does not fall back to a battlenet whisper", function()
+    local alice = newClient({
+        id = "alice", unit = "Alice", gameAccountID = 10, bnetAccountID = 1,
+        friends = { bnFriend("Bob#1234", 2, "Bob", 20) },
+    })
+    local bob = newClient({
+        id = "bob", unit = "Bob", gameAccountID = 20, bnetAccountID = 2,
+        friends = { bnFriend("Alice#9999", 1, "Alice", 10) },
+    })
+    alice.bnResult = 9
+    assertTrue(alice.session:Send(alice.session:Player("Bob-Stormrage"), { hi = 1 }))
+    advance({ alice, bob }, 1)
+    assertTrue(alice.lib.bnFallback == true)
+    alice.bnResult = nil
+    local gameBefore = countSends(alice, function(send) return send.distribution == "BN" end)
+    alice.session:Discover({ where = { "battlenet" }, wait = 1 })
+    advance({ alice, bob }, 0.1)
+    assertTrue(countSends(alice, function(send) return send.distribution == "BN" and kindOf(send.text) == "P" end) >= 1)
+    assertEq(countSends(alice, function(send) return send.distribution == "BN_WHISPER" and chatBodyKind(send) == "P" end), 0)
+    assertTrue(countSends(alice, function(send) return send.distribution == "BN" end) > gameBefore)
+    local gameAfter = countSends(alice, function(send) return send.distribution == "BN" end)
+    assertTrue(alice.session:Send(alice.session:Player("Bob"), { hi = 2 }))
+    advance({ alice, bob }, 1)
+    assertEq(countSends(alice, function(send) return send.distribution == "BN" end), gameAfter)
+end)
+
+Test.test("a discovery pong does not fall back to chat", function()
+    local friends = { { connected = true, name = "Bob-Stormrage" } }
+    local alice = newClient({ id = "alice", unit = "Alice", charFriends = friends })
+    local bob = newClient({ id = "bob", unit = "Bob" })
+    bob.addonResult = 9
+    alice.session:Discover({ where = { "friends" }, wait = 1 })
+    advance({ alice, bob }, 3)
+    assertTrue(countSends(bob, function(send) return send.chat ~= true and kindOf(send.text) == "O" end) >= 1)
+    assertEq(countSends(bob, function(send) return chatBodyKind(send) == "O" end), 0)
+end)
+
+local function countAsks(client, id)
+    local n = 0
+    for i = 1, #client.sends do
+        local send = client.sends[i]
+        if send.chat ~= true and type(send.text) == "string" and send.text:sub(1, 1) == "R" then
+            if not id or send.text:find(id, 1, true) then n = n + 1 end
+        end
+    end
+    return n
+end
+
+Test.test("a quiet lobby asks once and drops without a reannounce", function()
+    local host = newClient({ id = "host", unit = "Host" })
+    local watch = newClient({ id = "watch", unit = "Watch" })
+    host.session:EnableChannel("Board")
+    watch.session:EnableChannel("Board")
+    advance({ host, watch }, 0.5)
+    local id = host.session:ListLobby({ title = "Quiet", capacity = 2, info = {} }):Id()
+    advance({ host, watch }, 0.5)
+    assertEq(#watch.session:Lobbies(), 1)
+    dropClient(host)
+    advance({ watch }, 66)
+    assertEq(countAsks(watch, id), 1)
+    assertEq(#watch.session:Lobbies(), 1, "lobby dropped before the reannounce wait")
+    advance({ watch }, 31)
+    assertEq(#watch.session:Lobbies(), 0)
+    assertEq(countAsks(watch, id), 1, "asked more than once")
+end)
+
+Test.test("the host reannounces a lobby when asked", function()
+    local host = newClient({ id = "host", unit = "Host" })
+    local watch = newClient({ id = "watch", unit = "Watch" })
+    host.session:EnableChannel("Board")
+    watch.session:EnableChannel("Board")
+    advance({ host, watch }, 0.5)
+    local id = host.session:ListLobby({ title = "Still", capacity = 2, info = {} }):Id()
+    advance({ host, watch }, 0.5)
+    advance({ watch }, 66)
+    assertEq(countAsks(watch, id), 1)
+    local ads = countSends(host, function(send) return kindOf(send.text) == "Y" end)
+    advance({ host, watch }, 0.5)
+    assertTrue(countSends(host, function(send) return kindOf(send.text) == "Y" end) > ads, "host did not reannounce")
+    advance({ watch }, 40)
+    assertEq(#watch.session:Lobbies(), 1)
+    assertEq(watch.session:Lobbies()[1]:Title(), "Still")
+    assertEq(countAsks(watch, id), 1)
+end)
+
+Test.test("a fresh advertisement cancels a pending reannounce ask", function()
+    local host = newClient({ id = "host", unit = "Host" })
+    local watch = newClient({ id = "watch", unit = "Watch" })
+    host.session:EnableChannel("Board")
+    watch.session:EnableChannel("Board")
+    advance({ host, watch }, 0.5)
+    local id = host.session:ListLobby({ title = "Fresh", capacity = 2, info = {} }):Id()
+    advance({ host, watch }, 0.5)
+    local entry = watch.session.lobbies[id]
+    entry.announced = world.time - 61
+    watch.session.lobbyAsks = { [id] = { due = world.time + 2 } }
+    advance({ host }, 0.5)
+    advance({ watch }, 3)
+    assertEq(countAsks(watch, id), 0)
+    assertEq(#watch.session:Lobbies(), 1)
+end)
+
+Test.test("one reannounce ask suppresses the other", function()
+    local host = newClient({ id = "host", unit = "Host" })
+    local alice = newClient({ id = "alice", unit = "Alice" })
+    local bob = newClient({ id = "bob", unit = "Bob" })
+    host.session:EnableChannel("Board")
+    alice.session:EnableChannel("Board")
+    bob.session:EnableChannel("Board")
+    advance({ host, alice, bob }, 0.5)
+    local id = host.session:ListLobby({ title = "Shared", capacity = 2, info = {} }):Id()
+    advance({ host, alice, bob }, 0.5)
+    dropClient(host)
+    advance({ alice, bob }, 66)
+    assertEq(countAsks(alice, id) + countAsks(bob, id), 1)
+    advance({ alice, bob }, 31)
+    assertEq(#alice.session:Lobbies(), 0)
+    assertEq(#bob.session:Lobbies(), 0)
+end)
+
+Test.test("a lobby that keeps being advertised is not asked to reannounce", function()
+    local host = newClient({ id = "host", unit = "Host" })
+    local watch = newClient({ id = "watch", unit = "Watch" })
+    host.session:EnableChannel("Board")
+    watch.session:EnableChannel("Board")
+    advance({ host, watch }, 0.5)
+    local id = host.session:ListLobby({ title = "Live", capacity = 2, info = {} }):Id()
+    advance({ host, watch }, 70)
+    assertEq(countAsks(watch, id), 0)
+    assertEq(countAsks(host, id), 0)
+    assertEq(#watch.session:Lobbies(), 1)
+    assertEq(#host.session:Lobbies(), 1)
 end)

@@ -23,10 +23,13 @@ local session = LibStub("LibMultiplayer-1.0"):New({
     backoffMax = 30,
     blockInCombat = "auto",      -- "auto", true, or false
     blockInInstance = "auto",
+    debug = false,               -- print session traffic to chat
 })
 ```
 
 `blockInCombat` and `blockInInstance` set to `"auto"` hold the queue for combat or an instance only when `C_ChatInfo.InChatMessagingLockdown` does not exist. On clients that have it, a chat lockdown is always a hard block. The absolute timeout still elapses while sending is blocked. A blocked attempt does not consume a backoff step.
+
+`debug` prints session traffic to chat: sends, receives, acknowledgements, timeouts, discovery, and lobby changes. `session:Debug()` returns the flag. `session:Debug(true)` or `session:Debug(false)` changes it immediately. Heartbeats, pings, and repeated lobby advertisements stay quiet.
 
 Trial accounts fail `Discover` and `Send` with `"trial"`. Secret values (`issecretvalue`) are dropped.
 
@@ -44,6 +47,8 @@ player:Address()
 
 A Forever name is shown as `"First Last"` and whispered as `"First-Last"`. On retail, a same-realm whisper drops the realm. `session:Send` prefers `C_BattleNet.SendGameData` when the character is a same-project Battle.net friend. Otherwise it uses the hidden channel when that player was heard there, then an addon whisper, then the lobby host when both players are seated members of the same lobby. A failed send falls through to the next route. When every route is exhausted the message fails with `"offline"` (send result 12). Spectators are not relay endpoints.
 
+If `SendGameData` or `SendAddonMessage` is missing, throws, or fails and the chat equivalent gets through, later sends stay on that chat path. Battle.net uses `BNSendWhisper`. Everything else uses `SendChatMessage`. The line is `[prefix]` plus the normal payload, so a chat frame filter hides it. `CHAT_MSG_BN_WHISPER` and the matching whisper, channel, guild, and group events deliver it. `CHAT_MSG_ADDON` and `BN_CHAT_MSG_ADDON` stay the addon-message path. Throttles and a chat lockdown do not switch paths. Discovery pings and pongs ignore that switch.
+
 ## Discovery
 
 ```lua
@@ -55,7 +60,7 @@ session:Discover({
 })
 ```
 
-`"all"` searches guild, home group, character friends, and Battle.net friends, and the hidden channel when one is enabled. `"group"` is the home party or raid. An instance-only group is ignored. `onDone` receives the reason `"trial"` when the account cannot send addon messages.
+`Discover` stores the search and a background loop sends it. Those pings, and the pongs that answer them, use only `C_BattleNet.SendGameData` and `C_ChatInfo.SendAddonMessage`. They never use `BNSendWhisper` or `SendChatMessage`, even after other traffic has switched to chat. Guild, group, and the hidden channel each get one broadcast, then one person is asked every 1.5 seconds. The same person is not asked again for 48 hours after they answer, or for 1 hour if they do not. Answers are cached on the session and stored by `Serialize`. A later `Discover` reports a cached person without a ping when the friend list, Battle.net, guild roster, or group still shows them online, and skips them when one of those says they are offline. `"all"` searches guild, home group, character friends, and Battle.net friends, and the hidden channel when one is enabled. `"group"` is the home party or raid. An instance-only group is ignored. `onDone` still fires after `wait` with whoever answered or was cached in that window. It receives the reason `"trial"` when the account cannot send addon messages. The loop keeps asking anyone still due after `onDone`.
 
 ## Reliable messages
 
@@ -86,11 +91,11 @@ local session = LibStub("LibMultiplayer-1.0"):New({ prefix = "MyAddon" })
 session:Deserialize(MyAddonDB.session)
 ```
 
-The snapshot is a plain table: known players, outgoing and incoming sequence numbers, unacked payloads, the hidden channel, and lobbies this session hosted or joined (including a password this session already knew). Callbacks are not saved. Pending reliable messages are retried with a fresh timeout. `GetTime` resets on reload, so stored timestamps are not reused. Register `OnMessage` before or immediately after `Deserialize` so a retry that arrives during load is not dropped.
+The snapshot is a plain table: known players, outgoing and incoming sequence numbers, unacked payloads, the hidden channel, lobbies this session hosted or joined (including a password this session already knew), and the discovery cache. Callbacks are not saved. Pending reliable messages are retried with a fresh timeout. `GetTime` resets on reload, so stored timestamps are not reused. Discovery cache times use `GetServerTime` and are restored. Register `OnMessage` before or immediately after `Deserialize` so a retry that arrives during load is not dropped.
 
 A client that is mid-reload cannot receive. `Send` still queues; backoff retries until the peer is back or the absolute timeout elapses.
 
-Sends share a token bucket per prefix: burst 8, refill 4 per second. Queue priority is ACK, reliable data, discovery, then broadcast.
+Sends share a token bucket per prefix: burst 8, refill 4 per second. Queue priority is ACK, reliable data, discovery, then broadcast. A throttle result from the client pauses the whole queue for a second.
 
 ## Broadcasts
 
@@ -107,7 +112,7 @@ Broadcasts are best-effort and have no ACK. `nil` sends to guild, the home group
 session:EnableChannel("MyAddon")
 ```
 
-The channel is joined once the channel list is available, or after about a minute, then removed from the default chat frame. A heartbeat runs every 75 seconds. Lobby advertisements start at 1 second, double until 30 seconds, and also fire when someone joins or leaves. Cached ads expire after 150 seconds of silence. A `"No player named"` whisper echo is watched for 8 seconds, and pong replies are jittered between 0.2 and 1.7 seconds.
+The channel is joined once the channel list is available, or after about a minute, then removed from the default chat frame. A heartbeat runs every 75 seconds. Lobby advertisements start at 1 second, double until 30 seconds, and also fire when someone joins or leaves. A discovered lobby that is not advertised again for a minute asks the board channel to reannounce it, after a random delay of up to 5 seconds. Another client's ask, or a new advertisement, cancels that ask. If no advertisement arrives within 30 seconds of the ask, the lobby is dropped. A lobby that cannot ask is still dropped after 150 seconds. A `"No player named"` whisper echo is watched for 8 seconds, and pong replies are jittered between 0.2 and 1.7 seconds.
 
 ## Lobbies
 
@@ -135,7 +140,7 @@ session:OnLobbies(function(list) end)
 session:OnLobby(function(lobby) end)
 ```
 
-`ListLobby` gives the lobby a UUID from `lobby:Id()`. Advertisements carry that UUID, and `session:GetLobby(uuid)` returns the cached lobby, including after a reload. Hyphens in the UUID are optional for lookup. The hidden lobby channel is `L` plus the first eight hex characters of the UUID so the name stays within 31 characters and does not prefix the board channel. The host advertises immediately, then at 1, 2, 4, … seconds up to 30, and again whenever the roster changes. `session:Announce()` or `lobby:Announce()` sends one advertisement now and restarts that interval. Guests cannot announce.
+`ListLobby` gives the lobby a UUID from `lobby:Id()`. Advertisements carry that UUID, and `session:GetLobby(uuid)` returns the cached lobby, including after a reload. Hyphens in the UUID are optional for lookup. The hidden lobby channel is `L` plus the first eight hex characters of the UUID so the name stays within 31 characters and does not prefix the board channel. The host advertises immediately, then at 1, 2, 4, … seconds up to 30, and again whenever the roster changes. `session:Announce()` or `lobby:Announce()` sends one advertisement now and restarts that interval. Guests cannot announce. A client that has not seen an advertisement for a minute sends `R` plus the lobby id on the board channel, unless another client already asked or a new advertisement arrived. The host answers `R` by advertising again. The cached lobby is removed when that advertisement does not arrive within 30 seconds.
 
 A session hosts one lobby and sits in one lobby. `ListLobby` while you are a guest of someone else returns nil. Calling it again while you are already the host returns the existing lobby.
 

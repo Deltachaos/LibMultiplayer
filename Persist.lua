@@ -126,7 +126,32 @@ function Session:Serialize()
         lobbyRole = self.lobbyRole,
         relayHostName = self.relayHost and (self.relayHost.name or self.relayHost.heardName) or nil,
         broadcastId = self.broadcastId,
+        discovery = self:SerializeDiscovery(),
+        discoveryBroadcasts = self:SerializeDiscoveryBroadcasts(),
     }
+end
+
+function Session:SerializeDiscovery()
+    local list = {}
+    for _, rec in pairs(self.discoverCache or {}) do
+        if type(rec.name) == "string" and rec.name ~= "" then
+            list[#list + 1] = {
+                name = rec.name,
+                asked = rec.asked,
+                accepted = rec.accepted,
+            }
+        end
+    end
+    table.sort(list, function(a, b) return a.name < b.name end)
+    return list
+end
+
+function Session:SerializeDiscoveryBroadcasts()
+    local out = {}
+    for key, at in pairs(self.discoverBroadcasts or {}) do
+        if type(key) == "string" and type(at) == "number" then out[key] = at end
+    end
+    return out
 end
 
 function Session:Deserialize(data)
@@ -203,6 +228,28 @@ function Session:Deserialize(data)
     end
 
     if type(data.broadcastId) == "number" then self.broadcastId = data.broadcastId end
+
+    self.discoverCache = {}
+    local discovery = data.discovery or {}
+    for i = 1, #discovery do
+        local rec = discovery[i]
+        local player = rec and type(rec.name) == "string" and self:Intern(rec.name)
+        if player then
+            self.discoverCache[player.key] = {
+                name = player.name,
+                asked = tonumber(rec.asked),
+                accepted = tonumber(rec.accepted),
+            }
+        end
+    end
+    self.discoverBroadcasts = {}
+    if type(data.discoveryBroadcasts) == "table" then
+        for key, at in pairs(data.discoveryBroadcasts) do
+            if type(key) == "string" and type(at) == "number" then
+                self.discoverBroadcasts[key] = at
+            end
+        end
+    end
 
     if data.wantChannel and type(data.channelName) == "string" and data.channelName ~= "" then
         self:EnableChannel(data.channelName)

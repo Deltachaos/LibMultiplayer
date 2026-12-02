@@ -351,6 +351,27 @@ function Session:UnitFullName(unit)
     return name
 end
 
+function Session:PlayerByBnet(id)
+    if id == nil then return nil end
+    for _, player in pairs(self.byKey) do
+        if player.bnetAccountID == id or player.gameAccountID == id then return player end
+    end
+    local found
+    self:EachBattleNet(function(account, game)
+        if found or (account.bnetAccountID ~= id and game.gameAccountID ~= id) then return end
+        local full = self:CharacterFromGame(game)
+        if not full then return end
+        found = self:Intern(full)
+        if not found then return end
+        found.battleTag = account.battleTag
+        found.bnetAccountID = account.bnetAccountID
+        found.gameAccountID = game.gameAccountID
+        found._enriched = found.name
+        self.byGame[game.gameAccountID] = found
+    end)
+    return found
+end
+
 function Session:PlayerByGame(id)
     local known = self.byGame[id]
     if known then return known end

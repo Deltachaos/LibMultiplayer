@@ -30,6 +30,11 @@ local PRIO_DISCOVERY = ns.PRIO_DISCOVERY
 local PRIO_BROADCAST = ns.PRIO_BROADCAST
 local foreverCore = ns.foreverCore
 
+local DISCOVER_GAP = 1.5
+local DISCOVER_ACCEPT = 48 * 60 * 60
+local DISCOVER_RETRY = 60 * 60
+local DISCOVER_IDLE = 30
+
 function Session:Dispatch(player, text, distribution)
     if type(text) ~= "string" or text == "" then return end
     local f = fieldsN(text, 2)
@@ -95,6 +100,9 @@ function Session:Dispatch(player, text, distribution)
     elseif kind == "N" then
         local parts = fieldsN(text, 2)
         self:RemoveLobby(parts[2])
+    elseif kind == "R" then
+        local parts = fieldsN(text, 2)
+        self:OnReannounce(player, parts[2])
     end
 end
 
@@ -181,10 +189,13 @@ function Session:OnPong(player, text, distribution)
     if player.faction and mine ~= "" and player.faction ~= mine and player.onChannel then
         player.viaChannel = true
     end
+    player.online = true
+    self:RememberDiscover(player, true)
     local discover = self.discover
-    if not discover or discover.nonce ~= nonce or discover.found[player.key] then return end
+    if not discover or discover.done or discover.nonce ~= nonce or discover.found[player.key] then return end
     discover.found[player.key] = player
     discover.list[#discover.list + 1] = player
+    if self.debug then self:Log("found %s", self:Who(player)) end
     if discover.onPlayer then discover.onPlayer(player) end
 end
 
@@ -214,15 +225,125 @@ function Session:OnSelf(player, text)
     end
 end
 
-function Session:Discover(opts)
-    opts = opts or {}
-    if self:IsTrial() then
-        if opts.onDone then opts.onDone({}, "trial") end
-        return false
+function Session:WallTime()
+    if GetServerTime then
+        local ok, stamp = pcall(GetServerTime)
+        if ok and type(stamp) == "number" and stamp > 0 then return stamp end
     end
-    local where = opts.where or "all"
+    if time then return time() end
+    return 0
+end
+
+function Session:DiscoverRecord(player)
+    if not player or not player.key then return nil end
+    if not self.discoverCache then self.discoverCache = {} end
+    local rec = self.discoverCache[player.key]
+    if not rec then
+        rec = {}
+        self.discoverCache[player.key] = rec
+    end
+    rec.name = player.name or rec.name
+    return rec
+end
+
+function Session:RememberDiscover(player, accepted)
+    if not player or self:IsMe(player) then return end
+    local rec = self:DiscoverRecord(player)
+    if not rec then return end
+    local wall = self:WallTime()
+    if accepted then
+        rec.accepted = wall
+        rec.asked = wall
+    elseif not rec.asked then
+        rec.asked = wall
+    end
+end
+
+function Session:MarkDiscoverAsked(player)
+    local rec = self:DiscoverRecord(player)
+    if not rec then return end
+    rec.asked = self:WallTime()
+end
+
+function Session:DiscoverDue(player)
+    if not player or self:IsMe(player) then return false end
+    local rec = self.discoverCache and self.discoverCache[player.key]
+    if not rec then return true end
+    local wall = self:WallTime()
+    if rec.accepted and wall - rec.accepted < DISCOVER_ACCEPT then return false end
+    if rec.asked and wall - rec.asked < DISCOVER_RETRY then return false end
+    return true
+end
+
+function Session:DiscoverBroadcastDue(key)
+    if not self.discoverBroadcasts then self.discoverBroadcasts = {} end
+    local at = self.discoverBroadcasts[key]
+    if not at then return true end
+    return self:WallTime() - at >= DISCOVER_RETRY
+end
+
+function Session:NoteDiscoverBroadcast(key)
+    if not self.discoverBroadcasts then self.discoverBroadcasts = {} end
+    self.discoverBroadcasts[key] = self:WallTime()
+end
+
+-- true, false, or nil when no local roster knows this player.
+function Session:ClientOnline(player)
+    if not player then return nil end
+    local known, online = false, false
+    local function consider(isOnline)
+        known = true
+        if isOnline then online = true end
+    end
+    if C_FriendList and C_FriendList.GetNumFriends and C_FriendList.GetFriendInfoByIndex then
+        for i = 1, (C_FriendList.GetNumFriends() or 0) do
+            local info = C_FriendList.GetFriendInfoByIndex(i)
+            if info and info.name and not secret(info.name) and self:PlayerKey(info.name) == player.key then
+                consider(info.connected and true or false)
+                break
+            end
+        end
+    end
+    if (player.bnetAccountID or player.battleTag or player.gameAccountID) and BNGetNumFriends then
+        local saw = false
+        self:EachBattleNet(function(account, game)
+            if saw then return end
+            local sameAccount = (player.bnetAccountID and account.bnetAccountID == player.bnetAccountID)
+                or (player.battleTag and account.battleTag == player.battleTag)
+                or (player.gameAccountID and game.gameAccountID == player.gameAccountID)
+            if not sameAccount then return end
+            local full = self:CharacterFromGame(game)
+            if (full and self:PlayerKey(full) == player.key) or game.gameAccountID == player.gameAccountID then
+                saw = true
+            end
+        end)
+        consider(saw)
+    end
+    if IsInGuild and IsInGuild() and GetNumGuildMembers and GetGuildRosterInfo then
+        for i = 1, (GetNumGuildMembers() or 0) do
+            local name, _, _, _, _, _, _, _, isOnline = GetGuildRosterInfo(i)
+            if name and not secret(name) and self:PlayerKey(name) == player.key then
+                consider(isOnline and true or false)
+                break
+            end
+        end
+    end
+    if IsInGroup and IsInGroup() and GetNumGroupMembers and GetRaidRosterInfo then
+        for i = 1, (GetNumGroupMembers() or 0) do
+            local name, _, _, _, _, _, _, isOnline = GetRaidRosterInfo(i)
+            if name and not secret(name) and self:PlayerKey(name) == player.key then
+                consider(isOnline ~= false)
+                break
+            end
+        end
+    end
+    if not known then return nil end
+    return online
+end
+
+function Session:DiscoverWhere(where)
     local set = {}
-    if where == "all" then
+    if where == nil or where == "all" then
         set.guild, set.group, set.friends, set.battlenet = true, true, true, true
         if self.channelId or self.wantChannel then set.channel = true end
     elseif type(where) == "string" then
@@ -232,81 +353,211 @@ function Session:Discover(opts)
             if where[i] then set[where[i]] = true end
         end
     end
+    return set
+end
+
+function Session:CacheSees(player, set)
+    if set.friends and C_FriendList and C_FriendList.GetNumFriends and C_FriendList.GetFriendInfoByIndex then
+        for i = 1, (C_FriendList.GetNumFriends() or 0) do
+            local info = C_FriendList.GetFriendInfoByIndex(i)
+            if info and info.name and not secret(info.name) and self:PlayerKey(info.name) == player.key then
+                return true
+            end
+        end
+    end
+    if set.battlenet and (player.bnetAccountID or player.battleTag or player.gameAccountID) then return true end
+    if set.guild and IsInGuild and IsInGuild() and GetNumGuildMembers and GetGuildRosterInfo then
+        for i = 1, (GetNumGuildMembers() or 0) do
+            local name = GetGuildRosterInfo(i)
+            if name and not secret(name) and self:PlayerKey(name) == player.key then return true end
+        end
+    end
+    if set.group and IsInGroup and IsInGroup() and GetNumGroupMembers and GetRaidRosterInfo then
+        for i = 1, (GetNumGroupMembers() or 0) do
+            local name = GetRaidRosterInfo(i)
+            if name and not secret(name) and self:PlayerKey(name) == player.key then return true end
+        end
+    end
+    if set.channel and player.onChannel then return true end
+    return false
+end
+
+function Session:ReportCached(discover)
+    local set = discover.where
+    local broad = set.guild and set.group and set.friends and set.battlenet
+    for _, player in pairs(self.byKey) do
+        local rec = self.discoverCache and self.discoverCache[player.key]
+        if rec and rec.accepted and self:WallTime() - rec.accepted < DISCOVER_ACCEPT and not self:IsMe(player) then
+            if broad or self:CacheSees(player, set) then
+                local online = self:ClientOnline(player)
+                if online == false then
+                    player.online = false
+                else
+                    if online == true then player.online = true end
+                    if not discover.found[player.key] then
+                        discover.found[player.key] = player
+                        discover.list[#discover.list + 1] = player
+                        if self.debug then self:Log("discover cached %s", self:Who(player)) end
+                        if discover.onPlayer then discover.onPlayer(player) end
+                    end
+                end
+            end
+        end
+    end
+end
+
+function Session:NextDueFriend()
+    if not (C_FriendList and C_FriendList.GetNumFriends and C_FriendList.GetFriendInfoByIndex) then return nil end
+    for i = 1, (C_FriendList.GetNumFriends() or 0) do
+        local info = C_FriendList.GetFriendInfoByIndex(i)
+        if info and info.connected and info.name and not secret(info.name) then
+            local player = self:Player(info.name)
+            if player and self:DiscoverDue(player) and #self:Routes(player, false) > 0 then
+                return player
+            end
+        end
+    end
+    return nil
+end
+
+function Session:NextDueBattleNet()
+    local found
+    self:EachBattleNet(function(account, game)
+        if found then return end
+        local full = self:CharacterFromGame(game)
+        if not full then return end
+        local player = self:Intern(full)
+        if not player or not self:DiscoverDue(player) then return end
+        player.battleTag = account.battleTag
+        player.bnetAccountID = account.bnetAccountID
+        player.gameAccountID = game.gameAccountID
+        player._enriched = player.name
+        self.byGame[game.gameAccountID] = player
+        if #self:Routes(player, false) > 0 then found = player end
+    end)
+    return found
+end
+
+function Session:NextDueKnown()
+    for _, player in pairs(self.byKey) do
+        if self:DiscoverDue(player) and #self:Routes(player, false) > 0 then
+            return player
+        end
+    end
+    return nil
+end
+
+function Session:NextDiscoverProbe(discover)
+    local set = discover.where
+    if set.guild and IsInGuild and IsInGuild() and self:DiscoverBroadcastDue("guild") then
+        return { kind = "broadcast", channel = "GUILD", key = "guild" }
+    end
+    if set.group then
+        local channel = self:HomeGroup()
+        if channel and self:DiscoverBroadcastDue("group") then
+            return { kind = "broadcast", channel = channel, key = "group" }
+        end
+    end
+    if set.channel and self.channelId and self:DiscoverBroadcastDue("channel") then
+        return { kind = "broadcast", channel = "CHANNEL", key = "channel" }
+    end
+    if set.friends then
+        local player = self:NextDueFriend()
+        if player then return { kind = "player", player = player } end
+    end
+    if set.battlenet then
+        local player = self:NextDueBattleNet()
+        if player then return { kind = "player", player = player } end
+    end
+    if set.friends or set.battlenet or set.channel then
+        local player = self:NextDueKnown()
+        if player then return { kind = "player", player = player } end
+    end
+    return nil
+end
+
+function Session:SendDiscoverProbe(discover, item)
+    local ping = table.concat({ "P", discover.nonce, self:MyName(), self:Faction() }, SEP)
+    if item.kind == "broadcast" then
+        local routes
+        if item.channel == "CHANNEL" then
+            if not self.channelId then return false end
+            routes = { { kind = "broadcast", channel = "CHANNEL", target = self.channelId } }
+        else
+            routes = { { kind = "broadcast", channel = item.channel } }
+        end
+        self:NoteDiscoverBroadcast(item.key)
+        self:Enqueue({ text = ping, routes = routes, prio = PRIO_DISCOVERY })
+        if self.debug then self:Log("discover %s", tostring(item.channel)) end
+        return true
+    end
+    local player = item.player
+    local routes = self:Routes(player, false)
+    if #routes == 0 then return false end
+    self:MarkDiscoverAsked(player)
+    self:Enqueue({ text = ping, routes = routes, prio = PRIO_DISCOVERY })
+    if self.debug then self:Log("discover ask %s", self:Who(player)) end
+    return true
+end
+
+function Session:PumpDiscover()
+    local discover = self.discover
+    if not discover then return end
+    local t = now()
+    if discover.deadline and not discover.done and t >= discover.deadline then
+        discover.done = true
+        if self.debug then self:Log("discover done %d", #discover.list) end
+        if discover.onDone then discover.onDone(discover.list) end
+        discover.onPlayer = nil
+        discover.onDone = nil
+    end
+    if discover.nextSend and t < discover.nextSend then return end
+    if self:IsBlocked() or (self.sendHold and t < self.sendHold) then return end
+    local item = self:NextDiscoverProbe(discover)
+    if not item then
+        discover.nextSend = t + DISCOVER_IDLE
+        return
+    end
+    if self:SendDiscoverProbe(discover, item) then
+        discover.nextSend = t + DISCOVER_GAP
+    else
+        discover.nextSend = t + DISCOVER_GAP
+    end
+end
+
+function Session:Discover(opts)
+    opts = opts or {}
+    if self:IsTrial() then
+        if self.debug then self:Log("discover failed: trial") end
+        if opts.onDone then opts.onDone({}, "trial") end
+        return false
+    end
+    local previous = self.discover
+    if previous and previous.onDone and not previous.done then
+        previous.done = true
+        previous.onDone(previous.list)
+    end
+    local set = self:DiscoverWhere(opts.where)
     self.discoverNonce = (self.discoverNonce or 0) + 1
     local nonce = tostring(self.discoverNonce) .. tostring(math.random(100000, 999999))
-    self.discover = {
+    local discover = {
         nonce = nonce,
+        where = set,
         found = {},
         list = {},
         onPlayer = opts.onPlayer,
         onDone = opts.onDone,
         deadline = now() + (opts.wait or 3),
+        nextSend = 0,
     }
-    local ping = table.concat({ "P", nonce, self:MyName(), self:Faction() }, SEP)
-    local pinged = {}
-    local function pingPlayer(player)
-        if not player or self:IsMe(player) or pinged[player.key] then return false end
-        local routes = self:Routes(player, false)
-        if #routes == 0 then return false end
-        pinged[player.key] = true
-        self:Enqueue({ text = ping, routes = routes, prio = PRIO_DISCOVERY })
-        return true
+    self.discover = discover
+    if self.debug then
+        local names = {}
+        for name in pairs(set) do names[#names + 1] = name end
+        table.sort(names)
+        self:Log("discover %s", table.concat(names, ","))
     end
-    if set.guild and IsInGuild and IsInGuild() then
-        self:Enqueue({ text = ping, routes = { { kind = "broadcast", channel = "GUILD" } }, prio = PRIO_DISCOVERY })
-    end
-    if set.group then
-        local channel = self:HomeGroup()
-        if channel then
-            self:Enqueue({ text = ping, routes = { { kind = "broadcast", channel = channel } }, prio = PRIO_DISCOVERY })
-        end
-    end
-    if set.channel and self.channelId then
-        self:Enqueue({ text = ping, routes = { { kind = "broadcast", channel = "CHANNEL", target = self.channelId } }, prio = PRIO_DISCOVERY })
-    end
-    for _, stream in pairs(self.out) do
-        local player = stream.player
-        if player and not self:IsMe(player) and not pinged[player.key] then
-            local routes = self:Routes(player, false)
-            if #routes > 0 then
-                pinged[player.key] = true
-                self:Enqueue({ text = ping, routes = routes, prio = PRIO_DATA })
-            end
-        end
-    end
-    if set.channel or set.friends or set.battlenet then
-        local known = 0
-        for _, player in pairs(self.byKey) do
-            if known >= 20 then break end
-            if pingPlayer(player) then known = known + 1 end
-        end
-    end
-    if set.friends and C_FriendList and C_FriendList.GetNumFriends then
-        local sent = 0
-        for i = 1, (C_FriendList.GetNumFriends() or 0) do
-            if sent >= 15 then break end
-            local info = C_FriendList.GetFriendInfoByIndex(i)
-            if info and info.connected and info.name and not secret(info.name) then
-                if pingPlayer(self:Player(info.name)) then sent = sent + 1 end
-            end
-        end
-    end
-    if set.battlenet then
-        local sent = 0
-        self:EachBattleNet(function(account, game)
-            if sent >= 25 then return end
-            local full = self:CharacterFromGame(game)
-            if not full then return end
-            local player = self:Intern(full)
-            if not player or self:IsMe(player) then return end
-            player.battleTag = account.battleTag
-            player.bnetAccountID = account.bnetAccountID
-            player.gameAccountID = game.gameAccountID
-            player._enriched = player.name
-            self.byGame[game.gameAccountID] = player
-            if pingPlayer(player) then sent = sent + 1 end
-        end)
-    end
+    self:ReportCached(discover)
     return true
 end
 
@@ -326,7 +577,10 @@ local function chunkLobby(lobbyId, seq, encoded, checksum, enc)
 end
 
 function Session:Broadcast(payload, channel)
-    if self:IsTrial() then return false end
+    if self:IsTrial() then
+        if self.debug then self:Log("broadcast failed: trial") end
+        return false
+    end
     local lobbyCast = channel == "LOBBY" or (type(channel) == "table" and type(channel.Id) == "function")
     local okPack, encoded, checksum = pcall(packValue, payload)
     if not okPack then return false end
@@ -376,6 +630,7 @@ function Session:Broadcast(payload, channel)
         end
         fanout(entry.members)
         fanout(entry.watching)
+        if self.debug then self:Log("broadcast LOBBY %s", queued and "queued" or "no-route") end
         return queued
     end
     local chunks = chunkWire("B", id, encoded, checksum)
@@ -402,6 +657,7 @@ function Session:Broadcast(payload, channel)
             })
         end
     end
+    if self.debug then self:Log("broadcast %s", tostring(channel or "all")) end
     return true
 end
 
@@ -460,7 +716,10 @@ function Session:TryJoinChannel()
     if GetChannelName then
         local ok, id, name = pcall(GetChannelName, self.channelName)
         if ok and type(id) == "number" and id > 0 and (type(name) ~= "string" or name:lower() == self.channelName:lower()) then
-            self.channelId = id
+            if self.channelId ~= id then
+                self.channelId = id
+                if self.debug then self:Log("channel %s #%s", self.channelName, tostring(id)) end
+            end
             self:HideChannel()
             if self.advertisePending then self:Advertise(self.advertisePending) end
             return
@@ -477,12 +736,14 @@ function Session:TryJoinChannel()
     if not self:ChannelReady() then return end
     if (self.joinTries or 0) >= 5 then return end
     self.joinTries = (self.joinTries or 0) + 1
+    if self.debug then self:Log("join channel %s try %d", self.channelName, self.joinTries) end
     local join = JoinTemporaryChannel or JoinChannelByName
     if join then pcall(join, self.channelName) end
     if GetChannelName then
         local ok, id, name = pcall(GetChannelName, self.channelName)
         if ok and type(id) == "number" and id > 0 and (type(name) ~= "string" or name:lower() == self.channelName:lower()) then
             self.channelId = id
+            if self.debug then self:Log("channel %s #%s", self.channelName, tostring(id)) end
             self:HideChannel()
             self.lastBeat = 0
             if self.advertisePending then self:Advertise(self.advertisePending) end
@@ -516,6 +777,7 @@ function Session:OnPlayerNotFound(msg)
     local player = self:PlayerByAddress(name:gsub("%s+", "-"))
     if not player then player = self:PlayerByAddress(name) end
     if not player then return false end
+    if self.debug then self:Log("whisper miss %s", self:Who(player)) end
     local log = self.whisperLog[player:Address():lower()]
     if not log or now() - (log.at or 0) > WHISPER_ECHO then return false end
     if player.onChannel and not player.direct then

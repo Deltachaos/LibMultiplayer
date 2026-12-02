@@ -20,6 +20,9 @@ local WINDOW = ns.WINDOW
 local BURST = ns.BURST
 local RATE = ns.RATE
 local LOBBY_TTL = ns.LOBBY_TTL
+local LOBBY_QUIET = ns.LOBBY_QUIET
+local LOBBY_ASK_SPAN = ns.LOBBY_ASK_SPAN
+local LOBBY_ASK_WAIT = ns.LOBBY_ASK_WAIT
 local LOBBY_AD_MIN = ns.LOBBY_AD_MIN
 local LOBBY_AD_MAX = ns.LOBBY_AD_MAX
 local HEARTBEAT = ns.HEARTBEAT
@@ -199,6 +202,8 @@ end
 function Session:RemoveLobby(id)
     local entry = self.lobbies[id]
     if not entry then return end
+    self:CancelLobbyAsk(id)
+    self:DropReannounce(id)
     self:DropLobbyAds(id)
     local mine = (self.joined and self.joined.id == id) or (self.hosted and self.hosted.id == id)
     if mine then self:DropLobbyChannel(entry) end
@@ -242,6 +247,8 @@ function Session:UpsertLobby(desc, localListed)
     local rev = tonumber(desc.rev)
     if rev and entry.rev and rev < entry.rev then
         entry.seen = now()
+        entry.announced = entry.seen
+        self:CancelLobbyAsk(desc.id)
         return entry
     end
     if rev then entry.rev = rev end
@@ -252,6 +259,8 @@ function Session:UpsertLobby(desc, localListed)
         entry.members = members
     end
     entry.seen = now()
+    entry.announced = entry.seen
+    self:CancelLobbyAsk(desc.id)
     if desc.hasPassword ~= nil then
         local flag = desc.hasPassword and true or false
         if entry.hasPassword ~= flag then changed = true end
@@ -277,6 +286,9 @@ function Session:UpsertLobby(desc, localListed)
     end
     if created and not localListed then self:FireLobby(desc.id) end
     if changed then self:FireLobbies() end
+    if self.debug and changed and not localListed then
+        self:Log("lobby %s %q players=%d", tostring(entry.id), tostring(entry.title or ""), #(entry.members or {}))
+    end
     return entry
 end
 
@@ -312,6 +324,7 @@ function Session:Advertise(entry, reason)
         })
     end
     entry.seen = now()
+    entry.announced = entry.seen
     entry.advertisedAt = now()
     if reason == "tick" then
         local delay = entry.adDelay or LOBBY_AD_MIN
@@ -364,6 +377,108 @@ function Session:LobbyChannelName(id)
     end
     if #name > 31 then name = name:sub(1, 31) end
     return name
+end
+
+function Session:CancelLobbyAsk(id)
+    if self.lobbyAsks then self.lobbyAsks[id] = nil end
+end
+
+function Session:LobbyAsk(id)
+    self.lobbyAsks = self.lobbyAsks or {}
+    local rec = self.lobbyAsks[id]
+    if not rec then
+        rec = {}
+        self.lobbyAsks[id] = rec
+    end
+    return rec
+end
+
+function Session:DropReannounce(id)
+    if not id then return end
+    local i = 1
+    while i <= #self.queue do
+        local text = self.queue[i].text
+        local kind, lobbyId
+        if type(text) == "string" then
+            local f = fieldsN(text, 2)
+            kind, lobbyId = f[1], f[2]
+        end
+        if kind == "R" and lobbyId == id then
+            table.remove(self.queue, i)
+        else
+            i = i + 1
+        end
+    end
+end
+
+function Session:RequestReannounce(entry)
+    local channelId = self.BoardChannelId and self:BoardChannelId() or self.channelId
+    if not entry or not channelId then return false end
+    self:Enqueue({
+        text = table.concat({ "R", entry.id }, SEP),
+        routes = { { kind = "broadcast", channel = "CHANNEL", target = channelId } },
+        prio = PRIO_DISCOVERY,
+    })
+    if self.debug then self:Log("ask reannounce %s", tostring(entry.id)) end
+    return true
+end
+
+function Session:OnReannounce(player, id)
+    if type(id) ~= "string" or id == "" then return end
+    if player and self:IsMe(player) then return end
+    local resolved = self:ResolveLobbyId(id) or id
+    if self.hosted and self.lobbies[self.hosted.id] and self.hosted.id == resolved then
+        if self.debug then self:Log("reannounce %s", tostring(resolved)) end
+        self:Announce(resolved)
+        return
+    end
+    local entry = self.lobbies[resolved]
+    if not entry or entry.localListed then return end
+    self:DropReannounce(resolved)
+    local rec = self:LobbyAsk(resolved)
+    rec.due = nil
+    if not rec.askedAt then
+        local t = now()
+        rec.askedAt = t
+        rec.deadline = t + LOBBY_ASK_WAIT
+    end
+end
+
+function Session:PumpLobbyAsks()
+    local t = now()
+    local drop = {}
+    for id, entry in pairs(self.lobbies) do
+        local mine = entry.localListed or (self.hosted and self.hosted.id == id)
+        if mine then
+            self:CancelLobbyAsk(id)
+        else
+            local rec = self.lobbyAsks and self.lobbyAsks[id]
+            if rec and rec.deadline and t >= rec.deadline then
+                drop[#drop + 1] = id
+            else
+                local announced = entry.announced or entry.seen or 0
+                if t - announced > LOBBY_QUIET and not (rec and rec.askedAt) then
+                    if not rec or not rec.due then
+                        rec = self:LobbyAsk(id)
+                        rec.due = t + math.random() * LOBBY_ASK_SPAN
+                    end
+                    if rec.due and t >= rec.due then
+                        if self:RequestReannounce(entry) then
+                            rec.due = nil
+                            rec.askedAt = t
+                            rec.deadline = t + LOBBY_ASK_WAIT
+                        else
+                            rec.due = t + 1
+                        end
+                    end
+                end
+            end
+        end
+    end
+    for i = 1, #drop do
+        if self.debug then self:Log("lobby expired %s", tostring(drop[i])) end
+        self:RemoveLobby(drop[i])
+    end
 end
 
 function Session:DropLobbyAds(id)
@@ -469,6 +584,10 @@ end
 function Session:TryJoinLobbyChannel(entry)
     if not entry or not entry.wantChannel or not entry.channelName then return end
     if self:LobbyChannelId(entry) then
+        if self.debug and entry._debugChannel ~= entry.channelId then
+            entry._debugChannel = entry.channelId
+            self:Log("lobby channel %s #%s", tostring(entry.channelName), tostring(entry.channelId))
+        end
         self:HideNamedChannel(entry.channelName)
         return
     end
@@ -516,12 +635,14 @@ function Session:ListLobby(desc)
     self:WantLobbyChannel(entry)
     self:TryJoinLobbyChannel(entry)
     self:FireLobby(id)
+    if self.debug then self:Log("list lobby %s %q", tostring(id), tostring(entry.title or "")) end
     return self:WrapLobby(id)
 end
 
 function Session:DelistLobby()
     local entry = self.hosted
     if not entry then return false end
+    if self.debug then self:Log("delist %s", tostring(entry.id)) end
     local channelId = self.BoardChannelId and self:BoardChannelId() or self.channelId
     if channelId then
         self:Enqueue({
@@ -548,6 +669,9 @@ function Session:OnJoinResult(fn)
 end
 
 function Session:JoinResult(id, accepted, reason)
+    if self.debug then
+        self:Log("join %s %s%s", tostring(id), accepted and "accepted" or "rejected", (reason and reason ~= "") and (" " .. tostring(reason)) or "")
+    end
     local listeners = self.joinListeners
     if not listeners then return end
     for i = 1, #listeners do listeners[i](id, accepted and true or false, reason) end
@@ -811,6 +935,7 @@ function Session:Join(lobby, opts)
         self:JoinResult(id, false, "no-route")
         return false
     end
+    if self.debug then self:Log("join %s %s", tostring(id), spectator and "spectator" or "player") end
     self.pendingJoin = { id = id, password = entry.password, spectator = spectator }
     self:WantLobbyChannel(entry)
     self:TryJoinLobbyChannel(entry)
@@ -826,6 +951,7 @@ function Session:Leave()
     local entry = self.joined
     if not entry then return false end
     if self.hosted and self.hosted.id == entry.id then return self:DelistLobby() end
+    if self.debug then self:Log("leave %s", tostring(entry.id)) end
     self:DropLobbyChannel(entry)
     local host = entry.hostPlayer
     self.joined = nil
@@ -922,7 +1048,7 @@ end
 function Session:OnUpdate()
     if self.locked and C_ChatInfo and C_ChatInfo.InChatMessagingLockdown then
         local ok, locked = pcall(C_ChatInfo.InChatMessagingLockdown)
-        if ok and not locked then self.locked = false end
+        if ok and not locked then self:SetLocked(false) end
     end
     self:RunTimers()
     self:TryJoinChannel()
@@ -934,12 +1060,9 @@ function Session:OnUpdate()
             self:Advertise(self.hosted, "tick")
         end
     end
+    if self.PumpLobbyAsks then self:PumpLobbyAsks() end
     if self:PurgeLobbies() then self:FireLobbies() end
-    if self.discover and now() >= self.discover.deadline then
-        local discover = self.discover
-        self.discover = nil
-        if discover.onDone then discover.onDone(discover.list) end
-    end
+    if self.PumpDiscover then self:PumpDiscover() end
     self:ExpireChunks()
     self:PumpReliable()
     self:Flush()

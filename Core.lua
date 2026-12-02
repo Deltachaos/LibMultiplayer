@@ -10,6 +10,7 @@ Reliable player-to-player messaging, discovery, and lobbies for WoW addons.
         backoffMax = 30,
         blockInCombat = "auto",      -- "auto", true, or false
         blockInInstance = "auto",
+        debug = false,               -- print session traffic to chat
     })
 
     local player = session:Player("First Last")   -- or "Name", "Name-Realm", "Friend#1234"
@@ -62,7 +63,7 @@ README.md for the full usage. Run the tests with:
 lua5.1 ../LibUnitWow/run.lua
 ]]
 
-local MAJOR, MINOR = "LibMultiplayer-1.0", 13
+local MAJOR, MINOR = "LibMultiplayer-1.0", 18
 local Lib = LibStub:NewLibrary(MAJOR, MINOR)
 if not Lib then return end
 
@@ -74,6 +75,9 @@ local CHUNK = 80
 local WINDOW = 4
 local BURST, RATE = 8, 4
 local LOBBY_TTL = 150
+local LOBBY_QUIET = 60
+local LOBBY_ASK_SPAN = 5
+local LOBBY_ASK_WAIT = 30
 local LOBBY_AD_MIN = 1
 local LOBBY_AD_MAX = 30
 local LOBBY_AD = LOBBY_AD_MAX
@@ -206,6 +210,9 @@ local ns = {
     BURST = BURST,
     RATE = RATE,
     LOBBY_TTL = LOBBY_TTL,
+    LOBBY_QUIET = LOBBY_QUIET,
+    LOBBY_ASK_SPAN = LOBBY_ASK_SPAN,
+    LOBBY_ASK_WAIT = LOBBY_ASK_WAIT,
     LOBBY_AD_MIN = LOBBY_AD_MIN,
     LOBBY_AD_MAX = LOBBY_AD_MAX,
     LOBBY_AD = LOBBY_AD,
@@ -248,8 +255,85 @@ local function newSession(opts)
         lobbies = {},
         lobbyListeners = {},
         lobbyNewListeners = {},
+        discoverCache = {},
+        discoverBroadcasts = {},
+        debug = opts.debug and true or false,
     }, Session)
     return session
+end
+
+function Session:Debug(enabled)
+    if enabled == nil then return self.debug and true or false end
+    self.debug = enabled and true or false
+    return self.debug
+end
+
+function Session:Log(fmt, ...)
+    if not self.debug or type(print) ~= "function" then return end
+    local text
+    if select("#", ...) == 0 then
+        text = tostring(fmt)
+    else
+        local ok, formatted = pcall(string.format, tostring(fmt), ...)
+        text = ok and formatted or tostring(fmt)
+    end
+    print("|cFFFFAA00" .. tostring(self.prefix) .. ":|r " .. text)
+end
+
+function Session:Who(player)
+    if type(player) ~= "table" then return tostring(player) end
+    local name = player.name
+    if self.DisplayName then
+        local ok, text = pcall(self.DisplayName, self, player)
+        if ok and type(text) == "string" and text ~= "" then name = text end
+    end
+    return tostring(name or player.key or "?")
+end
+
+function Session:Brief(value)
+    local kind = type(value)
+    if kind == "string" then
+        if #value > 60 then return string.format("%q", value:sub(1, 57) .. "...") end
+        return string.format("%q", value)
+    elseif kind ~= "table" then
+        return tostring(value)
+    end
+    local keys = {}
+    for key in pairs(value) do keys[#keys + 1] = key end
+    table.sort(keys, function(a, b) return tostring(a) < tostring(b) end)
+    local parts = {}
+    local shown = 0
+    local function add(key)
+        if shown >= 8 then return end
+        shown = shown + 1
+        local item = value[key]
+        local text
+        if type(item) == "table" then
+            text = "{...}"
+        elseif type(item) == "string" then
+            text = (#item > 24) and string.format("%q", item:sub(1, 21) .. "...") or string.format("%q", item)
+        else
+            text = tostring(item)
+        end
+        parts[#parts + 1] = tostring(key) .. "=" .. text
+    end
+    if value.t ~= nil then add("t") end
+    for i = 1, #keys do
+        if shown >= 8 then break end
+        if keys[i] ~= "t" then add(keys[i]) end
+    end
+    if shown < #keys then parts[#parts + 1] = "..." end
+    return "{" .. table.concat(parts, " ") .. "}"
+end
+
+function Session:SetLocked(locked)
+    locked = locked and true or false
+    if locked == (self.locked and true or false) then
+        self.locked = locked
+        return
+    end
+    self.locked = locked
+    self:Log(locked and "send blocked" or "send unblocked")
 end
 
 function Lib:New(opts)
@@ -262,8 +346,20 @@ function Lib:New(opts)
     Lib.sessions[opts.prefix .. ":" .. tostring(session)] = session
     session:Bucket()
     session:NoteSelf()
+    if session.debug then session:Log("debug logging on") end
     return session
 end
+
+local CHAT_EVENT = {
+    CHAT_MSG_WHISPER = "WHISPER",
+    CHAT_MSG_CHANNEL = "CHANNEL",
+    CHAT_MSG_GUILD = "GUILD",
+    CHAT_MSG_PARTY = "PARTY",
+    CHAT_MSG_PARTY_LEADER = "PARTY",
+    CHAT_MSG_RAID = "RAID",
+    CHAT_MSG_RAID_LEADER = "RAID",
+    CHAT_MSG_BN_WHISPER = "BN",
+}
 
 if not Lib._frame and CreateFrame then
     local frame = CreateFrame("Frame")
@@ -273,8 +369,21 @@ if not Lib._frame and CreateFrame then
     frame:RegisterEvent("ADDON_RESTRICTION_STATE_CHANGED")
     frame:RegisterEvent("PLAYER_REGEN_ENABLED")
     frame:RegisterEvent("PLAYER_ENTERING_WORLD")
+    for eventName in pairs(CHAT_EVENT) do
+        frame:RegisterEvent(eventName)
+    end
     frame:SetScript("OnEvent", function(_, event, ...)
         if anySecret(event, ...) then return end
+        local chatDistribution = CHAT_EVENT[event]
+        if chatDistribution then
+            local text, sender, _, _, _, _, _, _, _, _, _, _, bnSenderID = ...
+            for _, session in pairs(Lib.sessions) do
+                if session.AcceptChat and session:AcceptChat(chatDistribution, text, sender, bnSenderID) then
+                    session:Flush()
+                end
+            end
+            return
+        end
         if event == "CHAT_MSG_ADDON" then
             local prefix, text, distribution, sender = ...
             if secret(prefix) then return end
@@ -296,9 +405,9 @@ if not Lib._frame and CreateFrame then
             for _, session in pairs(Lib.sessions) do
                 if C_ChatInfo and C_ChatInfo.InChatMessagingLockdown then
                     local ok, locked = pcall(C_ChatInfo.InChatMessagingLockdown)
-                    if ok and not locked then session.locked = false end
+                    if ok and not locked then session:SetLocked(false) end
                 elseif event ~= "ADDON_RESTRICTION_STATE_CHANGED" then
-                    session.locked = false
+                    session:SetLocked(false)
                 end
                 session:Flush()
             end
@@ -319,7 +428,28 @@ if not Lib._frame and CreateFrame then
         end
         return false
     end
+    local function hideChat(_, _, msg)
+        if anySecret(msg) or type(msg) ~= "string" then return false end
+        for _, session in pairs(Lib.sessions) do
+            if session.UnwrapChat and session:UnwrapChat(msg) then return true end
+        end
+        return false
+    end
     local add = (ChatFrameUtil and ChatFrameUtil.AddMessageEventFilter) or ChatFrame_AddMessageEventFilter
-    if add then pcall(add, "CHAT_MSG_SYSTEM", filter) end
+    if add then
+        pcall(add, "CHAT_MSG_SYSTEM", filter)
+        pcall(add, "CHAT_MSG_ADDON", hideChat)
+        pcall(add, "CHAT_MSG_BN_WHISPER", hideChat)
+        pcall(add, "CHAT_MSG_BN_WHISPER_INFORM", hideChat)
+        pcall(add, "CHAT_MSG_WHISPER", hideChat)
+        pcall(add, "CHAT_MSG_WHISPER_INFORM", hideChat)
+        pcall(add, "CHAT_MSG_CHANNEL", hideChat)
+        pcall(add, "CHAT_MSG_GUILD", hideChat)
+        pcall(add, "CHAT_MSG_PARTY", hideChat)
+        pcall(add, "CHAT_MSG_PARTY_LEADER", hideChat)
+        pcall(add, "CHAT_MSG_RAID", hideChat)
+        pcall(add, "CHAT_MSG_RAID_LEADER", hideChat)
+    end
     Lib._notFoundFilter = filter
+    Lib._chatFilter = hideChat
 end

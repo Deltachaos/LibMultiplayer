@@ -197,25 +197,144 @@ function Session:Wire(item)
     return nil
 end
 
-function Session:SendRaw(text, distribution, target)
-    if distribution == "BN" then
-        local send = C_BattleNet and C_BattleNet.SendGameData
-        if not send then return 9 end
-        local ok, a, b = pcall(send, target, self.prefix, text)
-        if not ok then return 9 end
-        local res = (b ~= nil) and b or a
-        if res == nil or res == true then return 0 end
-        if res == false then return 9 end
-        return res
-    end
-    local send = (C_ChatInfo and C_ChatInfo.SendAddonMessage) or SendAddonMessage
-    if not send then return 9 end
-    local ok, a, b = pcall(send, self.prefix, text, distribution, target)
-    if not ok then return 9 end
+function Session:ChatMark()
+    return "[" .. self.prefix .. "]"
+end
+
+function Session:WrapChat(text)
+    return self:ChatMark() .. text
+end
+
+function Session:UnwrapChat(text)
+    if type(text) ~= "string" then return nil end
+    local mark = self:ChatMark()
+    if text:sub(1, #mark) ~= mark then return nil end
+    return text:sub(#mark + 1)
+end
+
+local function callSend(fn, ...)
+    if type(fn) ~= "function" then return nil, true end
+    local ok, a, b = pcall(fn, ...)
+    if not ok then return nil, true end
     local res = (b ~= nil) and b or a
-    if res == nil or res == true then return 0 end
-    if res == false then return 9 end
-    return res
+    if res == nil or res == true then return 0, false end
+    if res == false then return 9, false end
+    if type(res) == "number" then return res, false end
+    return 9, false
+end
+
+function Session:CallGameData(target, text)
+    local send = C_BattleNet and C_BattleNet.SendGameData
+    return callSend(send, target, self.prefix, text)
+end
+
+function Session:CallAddon(text, distribution, target)
+    local send = (C_ChatInfo and C_ChatInfo.SendAddonMessage) or SendAddonMessage
+    return callSend(send, self.prefix, text, distribution, target)
+end
+
+function Session:SendBnWhisper(gameAccountID, text)
+    if type(BNSendWhisper) ~= "function" then return 9 end
+    local player = self.byGame and self.byGame[gameAccountID]
+    if player and not player.bnetAccountID and self.Enrich then self:Enrich(player) end
+    local account = (player and player.bnetAccountID) or gameAccountID
+    if not account then return 9 end
+    local line = self:WrapChat(text)
+    if #line > 255 then return 9 end
+    local code, broken = callSend(BNSendWhisper, account, line)
+    if broken or code == nil then return 9 end
+    return code
+end
+
+function Session:SendChat(text, distribution, target)
+    if type(SendChatMessage) ~= "function" then return 9 end
+    local line = self:WrapChat(text)
+    if #line > 255 then return 9 end
+    local chatType, channel = distribution, target
+    if distribution == "GUILD" or distribution == "PARTY" or distribution == "RAID" then
+        channel = nil
+    elseif distribution ~= "WHISPER" and distribution ~= "CHANNEL" then
+        return 9
+    end
+    local code, broken = callSend(SendChatMessage, line, chatType, nil, channel)
+    if broken or code == nil then return 9 end
+    return code
+end
+
+function Session:AcceptChat(distribution, text, sender, bnSenderID)
+    local body = self:UnwrapChat(text)
+    if not body then return false end
+    if distribution == "BN" then
+        local player = self:PlayerByBnet(bnSenderID)
+        if player and bnSenderID and not player.bnetAccountID then player.bnetAccountID = bnSenderID end
+        if player and player.gameAccountID then
+            self:Incoming("BN", body, nil, player.gameAccountID)
+        else
+            self:Incoming("BN", body, sender, bnSenderID)
+        end
+        return true
+    end
+    self:Incoming(distribution, body, sender)
+    return true
+end
+
+-- Soft results stay on the addon API: 3 and 8 are throttles, 11 is a chat lockdown.
+-- Any other failure is tried once on BNSendWhisper or SendChatMessage. A fallback
+-- that succeeds, or a primary call that throws or is missing, sticks for later sends.
+function Session:SendWithFallback(kind, primary, fallback)
+    local latched = (kind == "bn") and Lib.bnFallback or Lib.chatFallback
+    local function latch()
+        if kind == "bn" then Lib.bnFallback = true else Lib.chatFallback = true end
+    end
+    local primaryName = (kind == "bn") and "SendGameData" or "SendAddonMessage"
+    local fallbackName = (kind == "bn") and "BNSendWhisper" or "SendChatMessage"
+    if not latched then
+        local code, broken = primary()
+        if broken then
+            latch()
+            if self.debug then self:Log("%s failed; using %s", primaryName, fallbackName) end
+            return fallback()
+        end
+        if code == 0 or code == 3 or code == 8 or code == 11 then return code end
+        local alt = fallback()
+        if alt == 0 then
+            latch()
+            if self.debug then self:Log("%s code=%s; switched to %s", primaryName, tostring(code), fallbackName) end
+            return 0
+        end
+        if self.debug then
+            self:Log("%s code=%s; %s code=%s", primaryName, tostring(code), fallbackName, tostring(alt))
+        end
+        return code
+    end
+    return fallback()
+end
+
+function Session:SendDirect(text, distribution, target)
+    local code, broken
+    if distribution == "BN" then
+        code, broken = self:CallGameData(target, text)
+    else
+        code, broken = self:CallAddon(text, distribution, target)
+    end
+    if broken or code == nil then return 9 end
+    return code
+end
+
+function Session:SendRaw(text, distribution, target, direct)
+    if direct then return self:SendDirect(text, distribution, target) end
+    if distribution == "BN" then
+        return self:SendWithFallback("bn", function()
+            return self:CallGameData(target, text)
+        end, function()
+            return self:SendBnWhisper(target, text)
+        end)
+    end
+    return self:SendWithFallback("chat", function()
+        return self:CallAddon(text, distribution, target)
+    end, function()
+        return self:SendChat(text, distribution, target)
+    end)
 end
 
 function Session:FailItem(item, reason)
@@ -243,6 +362,7 @@ end
 
 function Session:FlushOne()
     if self:IsBlocked() then return false end
+    if self.sendHold and now() < self.sendHold then return false end
     local bucket = self:Bucket()
     if bucket.tokens < 1 then return false end
     local t = now()
@@ -268,16 +388,19 @@ function Session:FlushOne()
         best.routeIndex = best.routeIndex + 1
         if not best.routes[best.routeIndex] then
             table.remove(self.queue, bestAt)
+            if self.debug then self:Log("wire no-route kind=%s", type(best.text) == "string" and best.text:sub(1, 1) or "?") end
             self:FailItem(best, "no-route")
         end
         return true
     end
     if #text > 255 then
         table.remove(self.queue, bestAt)
+        if self.debug then self:Log("wire too-long %d via %s", #text, tostring(distribution)) end
         self:FailItem(best, "too-long")
         return true
     end
-    local code = self:SendRaw(text, distribution, target)
+    local kind = type(best.text) == "string" and best.text:sub(1, 1) or ""
+    local code = self:SendRaw(text, distribution, target, kind == "P" or kind == "O")
     bucket.tokens = bucket.tokens - 1
     if code == 0 then
         if distribution == "WHISPER" then
@@ -285,18 +408,35 @@ function Session:FlushOne()
             if route and route.player then self:LogWhisper(route.player, best.text) end
         end
         table.remove(self.queue, bestAt)
-        if self.locked then self.locked = false end
+        if self.locked then self:SetLocked(false) end
+        if self.debug then
+            local kind = text:sub(1, 1)
+            local quiet = kind == "U" or kind == "P" or kind == "O" or kind == "Y" or kind == "S"
+            local group = best.group
+            if not quiet and (not group or not group.logged) then
+                if group then group.logged = true end
+                self:Log("out %s via %s to %s", kind, tostring(distribution), tostring(target))
+            end
+        end
         self:SentItem(best)
         return true
     elseif code == 3 or code == 8 then
-        best.notBefore = t + 1
-        return true
+        self.sendHold = t + 1
+        best.notBefore = self.sendHold
+        if self.debug and not best.throttled then
+            best.throttled = true
+            self:Log("wire throttle code=%s via %s to %s", tostring(code), tostring(distribution), tostring(target))
+        end
+        return false
     elseif code == 11 then
-        self.locked = true
+        self:SetLocked(true)
         best.notBefore = t + 2
         return true
     else
         local reason = (code == 12) and "offline" or "send"
+        if self.debug then
+            self:Log("wire fail code=%s via %s to %s kind=%s", tostring(code), tostring(distribution), tostring(target), text:sub(1, 1))
+        end
         best.routeIndex = best.routeIndex + 1
         if not best.routes[best.routeIndex] then
             table.remove(self.queue, bestAt)
